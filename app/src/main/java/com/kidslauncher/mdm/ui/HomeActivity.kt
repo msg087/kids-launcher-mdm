@@ -26,6 +26,9 @@ import com.kidslauncher.mdm.server.TsnetClient
 import com.kidslauncher.mdm.server.reevaluateLockReasonFromCache
 import com.kidslauncher.mdm.openAppsList
 import com.kidslauncher.mdm.openDiscoverApps
+import com.kidslauncher.mdm.server.applyNativeProvisioningExtrasOnce
+import com.kidslauncher.mdm.server.enrollmentListenerDeferred
+import com.kidslauncher.mdm.server.startListenerAfterEnrollment
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.requestNotificationPermission
 import com.kidslauncher.mdm.setDefaultHomeScreen
@@ -225,7 +228,12 @@ class HomeActivity : UIObjectActivity() {
         // auth key configured), so calling it on every resume - not just the first - is safe, not
         // wasteful; MdmSyncWorker's regular sync cycle is the retry-until-connected backstop
         // either way.
-        CoroutineScope(Dispatchers.IO).launch { TsnetClient.connectFromPreferences(this@HomeActivity) }
+        if (LauncherPreferences.mdm().enrolled()) {
+            if (enrollmentListenerDeferred) startListenerAfterEnrollment(this)
+            CoroutineScope(Dispatchers.IO).launch { TsnetClient.connectFromPreferences(this@HomeActivity) }
+        } else {
+            applyNativeProvisioningExtrasOnce(this, null)
+        }
         // Fresh check against the clock every time the home screen comes to the foreground, not
         // just on the 60-second timer - covers e.g. the device having been asleep since the last
         // tick.

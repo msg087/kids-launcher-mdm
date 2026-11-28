@@ -18,7 +18,7 @@ import com.kidslauncher.mdm.apps.AbstractAppInfo
 import com.kidslauncher.mdm.apps.AbstractDetailedAppInfo
 import com.kidslauncher.mdm.server.AppEnforcer
 import com.kidslauncher.mdm.server.BootState
-import com.kidslauncher.mdm.server.CommandListenerService
+import com.kidslauncher.mdm.server.startListenerAfterEnrollment
 import com.kidslauncher.mdm.server.KidVpnService
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.preferences.migratePreferencesToNewVersion
@@ -227,7 +227,9 @@ class Application : android.app.Application() {
         // CommandListenerService both holds the SSE connection and drives the periodic backstop
         // sync directly off its own timer - see that class's doc comment for why this replaced a
         // separate WorkManager-based schedule() call here.
-        CommandListenerService.start(this)
+        // Android may start this process only to negotiate provisioning, before Device
+        // Owner privileges exist. The successful enrollment path starts the listener.
+        if (LauncherPreferences.mdm().enrolled()) startListenerAfterEnrollment(this)
 
         // The on-device DNS filter is the device's baseline network path now, not an
         // admin-configurable feature - see CLAUDE.md's on-device-filtering migration writeup.
@@ -236,7 +238,7 @@ class Application : android.app.Application() {
         // doc comment. Gated on the cached vpnFilterEnabled preference (PolicyResponse.vpnFilterEnabled,
         // see AppEnforcer.applyVpnRestrictions) so a device a parent has turned filtering off for
         // doesn't flash it back on for a moment on every launch before the first sync corrects it.
-        if (LauncherPreferences.mdm().vpnFilterEnabled()) {
+        if (LauncherPreferences.mdm().enrolled() && LauncherPreferences.mdm().vpnFilterEnabled()) {
             KidVpnService.start(this)
         }
         // The embedded tailnet connection deliberately does NOT kick off here - TsnetClient.connect

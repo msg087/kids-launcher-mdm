@@ -32,6 +32,10 @@
         android:summary="@string/settings_mdm_scan_setup_qr_summary" />
 
     <Preference
+        android:key="settings_setup_log"
+        android:title="@string/settings_setup_log" />
+
+    <Preference
         android:key="settings_mdm_enroll_now"
         android:title="@string/settings_mdm_enroll_now" />
 

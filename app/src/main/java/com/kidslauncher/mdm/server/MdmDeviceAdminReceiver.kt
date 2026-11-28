@@ -21,6 +21,7 @@ class MdmDeviceAdminReceiver : DeviceAdminReceiver() {
     override fun onEnabled(context: Context, intent: Intent) {
         super.onEnabled(context, intent)
         Log.i(LOG_TAG, "Device admin enabled")
+        SetupDiagnostics.record(context, "Android enabled device admin")
     }
 
     override fun onDisabled(context: Context, intent: Intent) {
@@ -31,6 +32,7 @@ class MdmDeviceAdminReceiver : DeviceAdminReceiver() {
     override fun onProfileProvisioningComplete(context: Context, intent: Intent) {
         super.onProfileProvisioningComplete(context, intent)
         Log.i(LOG_TAG, "Provisioning complete")
+        SetupDiagnostics.record(context, "Android sent provisioning complete")
 
         val bundle = intent.getParcelableExtra(
             DevicePolicyManager.EXTRA_PROVISIONING_ADMIN_EXTRAS_BUNDLE,

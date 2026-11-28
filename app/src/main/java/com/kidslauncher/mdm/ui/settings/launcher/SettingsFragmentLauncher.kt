@@ -30,6 +30,8 @@ import com.kidslauncher.mdm.server.QuickControls
 import com.kidslauncher.mdm.server.UnifiedPushRegistrationReceiver
 import com.kidslauncher.mdm.server.UnifiedPushRelay
 import com.kidslauncher.mdm.server.applyProvisioningExtras
+import com.kidslauncher.mdm.server.SetupDiagnostics
+import com.kidslauncher.mdm.server.startListenerAfterEnrollment
 import com.kidslauncher.mdm.server.cachedPolicy
 import com.kidslauncher.mdm.server.createMdmApi
 import com.kidslauncher.mdm.server.dto.EnrollRequest
@@ -112,6 +114,22 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
         }
 
         val mdm = LauncherPreferences.mdm()
+
+        findPreference<Preference>("settings_setup_log")?.setOnPreferenceClickListener {
+            val context = requireContext()
+            val log = SetupDiagnostics.read(context)
+            AlertDialog.Builder(context)
+                .setTitle(R.string.settings_setup_log)
+                .setMessage(log.ifBlank { getString(R.string.settings_setup_log_empty) })
+                .setPositiveButton(android.R.string.ok, null)
+                .apply {
+                    if (log.isNotBlank()) setNeutralButton(android.R.string.copy) { _, _ ->
+                        copyToClipboard(context, log)
+                    }
+                }
+                .show()
+            true
+        }
 
         val serverUrl = findPreference<Preference>(mdm.keys().serverUrl())
         serverUrl?.summary = mdm.serverUrl().orNotSet()
@@ -339,6 +357,7 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
 
         CoroutineScope(Dispatchers.IO).launch {
             val outcome = try {
+                TsnetClient.connectFromPreferences(context)
                 val response = createMdmApi(serverUrl).enroll(EnrollRequest(enrollmentCode))
                 val body = response.body()
                 if (response.isSuccessful && body != null) {
@@ -354,6 +373,8 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
                 outcome.onSuccess { enrollResponse ->
                     mdm.deviceToken(enrollResponse.deviceToken)
                     mdm.enrolled(true)
+                    SetupDiagnostics.record(context, "Manual enrollment accepted")
+                    startListenerAfterEnrollment(context)
                     Toast.makeText(context, R.string.toast_mdm_enroll_success, Toast.LENGTH_LONG)
                         .show()
                 }.onFailure { e ->

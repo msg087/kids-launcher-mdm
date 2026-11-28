@@ -28,11 +28,21 @@ class ProvisioningModeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.i(LOG_TAG, "GET_PROVISIONING_MODE - answering fully managed device")
+        val extras = intent.adminExtrasBundle()
+        val offered = intent.getIntegerArrayListExtra(DevicePolicyManager.EXTRA_PROVISIONING_ALLOWED_PROVISIONING_MODES)
+        if (offered != null && DevicePolicyManager.PROVISIONING_MODE_FULLY_MANAGED_DEVICE !in offered) {
+            SetupDiagnostics.record(this, "Android did not offer fully managed mode (offered: ${offered.joinToString()})")
+            setResult(RESULT_CANCELED)
+            finish()
+            return
+        }
+        SetupDiagnostics.record(this, "Android requested management mode; returning fully managed")
+        rememberProvisioningExtras(this, extras)
         val result = Intent().putExtra(
             DevicePolicyManager.EXTRA_PROVISIONING_MODE,
             DevicePolicyManager.PROVISIONING_MODE_FULLY_MANAGED_DEVICE,
         )
-        intent.adminExtrasBundle()?.let {
+        extras?.let {
             result.putExtra(DevicePolicyManager.EXTRA_PROVISIONING_ADMIN_EXTRAS_BUNDLE, it)
         }
         setResult(RESULT_OK, result)
@@ -52,6 +62,10 @@ class ProvisioningComplianceActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.i(LOG_TAG, "ADMIN_POLICY_COMPLIANCE - starting auto-enroll")
+        SetupDiagnostics.record(this, "Android started policy compliance")
+        if (intent.adminExtrasBundle() == null) {
+            SetupDiagnostics.record(this, "No QR bundle on compliance intent; checking saved handoff")
+        }
         applyNativeProvisioningExtrasOnce(this, intent.adminExtrasBundle())
         setResult(RESULT_OK)
         finish()
