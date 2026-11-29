@@ -3,6 +3,9 @@ package com.kidslauncher.mdm.apps
 import android.content.Context
 import android.content.pm.PackageManager
 import com.kidslauncher.mdm.preferences.LauncherPreferences
+import com.kidslauncher.mdm.server.OfflineOverride
+import com.kidslauncher.mdm.server.PolicyAccessDecision
+import com.kidslauncher.mdm.server.cachedPolicy
 import java.util.Locale
 
 class AppFilter(
@@ -21,6 +24,7 @@ class AppFilter(
         apps = apps.filter { info ->
             hiddenVisibility.predicate(hidden, info)
                     && pinnedVisibility.predicate(pinned, info)
+                    && isLocallyAuthorized(info)
                     && !isMdmSuspended(info)
         }
 
@@ -40,6 +44,17 @@ class AppFilter(
         } catch (e: PackageManager.NameNotFoundException) {
             false
         }
+    }
+
+    /**
+     * PackageManager state converges asynchronously after a policy/install callback. Use the same
+     * cached authorization decision as enforcement so an unauthorized icon is not briefly offered
+     * during that window. OS suspension remains the authoritative check for group pauses.
+     */
+    private fun isLocallyAuthorized(info: AbstractDetailedAppInfo): Boolean {
+        if (OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return true
+        val packageName = (info.getRawInfo() as? AppInfo)?.packageName ?: return true
+        return PolicyAccessDecision.from(cachedPolicy()).allows(packageName)
     }
 
     companion object {

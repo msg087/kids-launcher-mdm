@@ -114,4 +114,21 @@ class AppGroupRulesTest {
         assertEquals(1_000L, totals["tv.example"])
         assertNull(onScreen)
     }
+
+    @Test
+    fun `next group transition crosses overnight allowed-hours boundary`() {
+        val now = at(23, 59)
+        val transition = AppGroupRules.nextTransitionAt(
+            group(start = 22 * 60, end = 2 * 60),
+            now,
+            usedMinutes = 0,
+        )!!
+        val atTransition = (now.clone() as Calendar).apply { timeInMillis = transition }
+        assertEquals(2, atTransition.get(Calendar.HOUR_OF_DAY))
+        assertEquals(0, atTransition.get(Calendar.MINUTE))
+        assertEquals(
+            GroupBlockReason.OUTSIDE_HOURS,
+            AppGroupRules.blockReason(group(start = 22 * 60, end = 2 * 60), atTransition, 0),
+        )
+    }
 }

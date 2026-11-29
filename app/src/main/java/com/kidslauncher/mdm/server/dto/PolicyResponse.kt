@@ -3,7 +3,9 @@ package com.kidslauncher.mdm.server.dto
 import kotlinx.serialization.Serializable
 
 /**
- * Response from `GET /api/devices/policy`. [allowlist] null/empty means "no restriction". Minute
+ * Response from `GET /api/devices/policy`. Legacy responses omit [appAccessMode], where null/empty
+ * [allowlist] retains the old unrestricted meaning. New-capability allowlist mode treats an empty
+ * list as no optional/user applications; unrestricted is an explicit parent choice. Minute
  * fields are minutes-since-midnight, same representation [com.kidslauncher.mdm.server.KidModeEnforcer]
  * already expects - null or a matching start/end means "no restriction" for that window.
  * [kioskDesired] is the server-authoritative kiosk switch: the admin site sets it, the device
@@ -40,6 +42,14 @@ import kotlinx.serialization.Serializable
  */
 @Serializable
 data class PolicyResponse(
+    /** Enrollment-generation authority from server Prompt 02; changes require identity reconciliation. */
+    val policyEpoch: String? = null,
+    /** Durable server authority; stale revisions are rejected before replacing the local cache. */
+    val policyRevision: Long? = null,
+    /** `setup_required` or `active` when the server supports the policy-state capability. */
+    val policyState: String? = null,
+    /** `allowlist` or explicitly-authorized `unrestricted`; absent retains legacy wire behavior. */
+    val appAccessMode: String? = null,
     val allowlist: List<String>? = null,
     val weekdayStartMinutes: Int? = null,
     val weekdayEndMinutes: Int? = null,

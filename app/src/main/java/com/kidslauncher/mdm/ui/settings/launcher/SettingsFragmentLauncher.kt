@@ -24,6 +24,7 @@ import com.kidslauncher.mdm.getDeviceInfo
 import com.kidslauncher.mdm.server.TsnetClient
 import com.kidslauncher.mdm.server.AppEnforcer
 import com.kidslauncher.mdm.server.AppGroups
+import com.kidslauncher.mdm.server.BlockedEventLog
 import com.kidslauncher.mdm.server.OfflineOverride
 import com.kidslauncher.mdm.server.MdmDeviceAdminReceiver
 import com.kidslauncher.mdm.server.QuickControls
@@ -31,10 +32,7 @@ import com.kidslauncher.mdm.server.UnifiedPushRegistrationReceiver
 import com.kidslauncher.mdm.server.UnifiedPushRelay
 import com.kidslauncher.mdm.server.applyProvisioningExtras
 import com.kidslauncher.mdm.server.SetupDiagnostics
-import com.kidslauncher.mdm.server.startListenerAfterEnrollment
 import com.kidslauncher.mdm.server.cachedPolicy
-import com.kidslauncher.mdm.server.createMdmApi
-import com.kidslauncher.mdm.server.dto.EnrollRequest
 import com.kidslauncher.mdm.server.dto.ProvisioningExtras
 import com.kidslauncher.mdm.server.performBrowserHistorySync
 import com.kidslauncher.mdm.server.performJournalSync
@@ -44,6 +42,7 @@ import com.kidslauncher.mdm.openAppsList
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.ui.LegalInfoActivity
 import com.kidslauncher.mdm.ui.PlaySignInActivity
+import com.kidslauncher.mdm.ui.settings.SettingsActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -88,6 +87,20 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
      * [onResume] once they come back. See [openUsageAccessSettings]. */
     private var liftedForUsageAccess = false
     private var overrideReportPendingBefore = false
+
+    override fun onPreferenceTreeClick(preference: Preference): Boolean {
+        val settings = activity as? SettingsActivity
+        if (settings != null && !settings.hasParentAuthorization()) {
+            Toast.makeText(
+                requireContext(),
+                R.string.settings_gate_session_expired,
+                Toast.LENGTH_LONG,
+            ).show()
+            activity?.finish()
+            return true
+        }
+        return super.onPreferenceTreeClick(preference)
+    }
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         setPreferencesFromResource(R.xml.preferences, rootKey)
@@ -337,8 +350,7 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
      * Dev-testing shortcut: enrolls directly against the server URL typed into the preference
      * field above and the one-shot code shown on the admin site, over the local network, without
      * needing the full factory-reset -> scan-QR provisioning flow. Only touches the server's
-     * enroll endpoint - it doesn't grant Device Owner (that still needs
-     * `adb shell dpm set-device-owner` or real provisioning).
+     * durable setup lifecycle. It refuses to claim enrollment/ready without Device Owner.
      */
     private fun enrollWithServer(context: Context, enrollmentCode: String) {
         val mdm = LauncherPreferences.mdm()
@@ -356,25 +368,15 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
         }
 
         CoroutineScope(Dispatchers.IO).launch {
-            val outcome = try {
-                TsnetClient.connectFromPreferences(context)
-                val response = createMdmApi(serverUrl).enroll(EnrollRequest(enrollmentCode))
-                val body = response.body()
-                if (response.isSuccessful && body != null) {
-                    Result.success(body)
-                } else {
-                    Result.failure(Exception("HTTP ${response.code()}"))
-                }
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
+            val outcome = applyProvisioningExtras(
+                context.applicationContext,
+                ProvisioningExtras(serverUrl, "", enrollmentCode),
+            )
 
             withContext(Dispatchers.Main) {
-                outcome.onSuccess { enrollResponse ->
-                    mdm.deviceToken(enrollResponse.deviceToken)
-                    mdm.enrolled(true)
-                    SetupDiagnostics.record(context, "Manual enrollment accepted")
-                    startListenerAfterEnrollment(context)
+                outcome.onSuccess {
+                    SetupDiagnostics.record(context, "manual_enrollment_ready")
+                    BlockedEventLog.refreshAuthority(context)
                     Toast.makeText(context, R.string.toast_mdm_enroll_success, Toast.LENGTH_LONG)
                         .show()
                 }.onFailure { e ->

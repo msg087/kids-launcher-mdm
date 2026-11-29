@@ -19,6 +19,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.pcap4j.packet.IpSelector
 import org.pcap4j.packet.IpV4Packet
 import org.pcap4j.packet.UdpPacket
@@ -67,6 +69,11 @@ private const val MTU = 32767
 class KidVpnService : VpnService() {
     private var pfd: ParcelFileDescriptor? = null
     private val scope = CoroutineScope(Dispatchers.IO + Job())
+    // DoT forwarding waits up to five seconds. Without a cap, a packet burst
+    // could retain one coroutine and packet copy per request until the process
+    // is killed. Excess packets are deterministically dropped; normal DNS
+    // retry behavior recovers them.
+    private val inFlight = Semaphore(32)
 
     override fun onCreate() {
         super.onCreate()
@@ -199,16 +206,49 @@ class KidVpnService : VpnService() {
                 input.read(buffer)
             } catch (e: Exception) {
                 Log.w(LOG_TAG, "VPN interface read failed, stopping read loop", e)
+                invalidateFailedTunnel(fd, "VPN interface read failed")
                 return
             }
-            if (length <= 0) continue
+            if (length <= 0) {
+                invalidateFailedTunnel(fd, "VPN interface reached EOF")
+                return
+            }
             val packetData = buffer.copyOfRange(0, length)
-            scope.launch { handlePacket(packetData, output, writeLock) }
+            scope.launch {
+                if (inFlight.tryAcquire()) {
+                    try {
+                        handlePacket(packetData, output, writeLock)
+                    } finally {
+                        inFlight.release()
+                    }
+                } else {
+                    Log.w(LOG_TAG, "Dropping DNS packet: in-flight limit reached")
+                }
+            }
+        }
+    }
+
+    /** An old reader may outlive a tunnel replacement. Only the reader for the
+     * currently published descriptor may clear it; otherwise an old EOF would
+     * make a healthy replacement look dead. */
+    private fun invalidateFailedTunnel(fd: ParcelFileDescriptor, reason: String) {
+        mainHandler.post {
+            if (pfd === fd) {
+                Log.w(LOG_TAG, reason)
+                pfd = null
+                try {
+                    fd.close()
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
     private fun handlePacket(data: ByteArray, output: FileOutputStream, writeLock: Any) {
         try {
+            // This narrow packet path intentionally supports IPv4 UDP/53 only.
+            // TCP fallback and IPv6 are not intercepted by this service and must
+            // remain qualification gates rather than implied firewall coverage.
             val ipPacket = IpSelector.newPacket(data, 0, data.size) as? IpV4Packet ?: return
             val udpPacket = ipPacket.payload as? UdpPacket ?: return
             if (udpPacket.header.dstPort.valueAsInt() != 53) return
@@ -231,6 +271,17 @@ class KidVpnService : VpnService() {
                 DnsFilterEngine.resolveUpstream(query, upstream, ::protect)
             }
             if (responseBytes == null) return
+            val upstreamResponse = try {
+                Message(responseBytes)
+            } catch (_: Exception) {
+                return
+            }
+            // Never reflect an unrelated/spoofed upstream packet back into the
+            // app. The transaction ID alone is insufficient when requests race.
+            if (upstreamResponse.header.id != message.header.id ||
+                upstreamResponse.question?.name != question.name ||
+                upstreamResponse.question?.type != question.type
+            ) return
 
             val responsePacket = buildResponsePacket(ipPacket, udpPacket, responseBytes)
             synchronized(writeLock) {

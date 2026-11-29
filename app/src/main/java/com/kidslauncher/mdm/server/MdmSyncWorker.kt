@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import android.os.Build
 import android.util.Log
 import com.kidslauncher.mdm.BuildConfig
 import com.kidslauncher.mdm.R
@@ -24,6 +25,11 @@ import com.kidslauncher.mdm.server.dto.TrackedAppUpdate
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import okhttp3.ResponseBody
@@ -47,6 +53,15 @@ private const val LOG_TAG = "MdmSyncWorker"
 // occasional redundant back-to-back sync when two triggers land close together, which is cheap
 // compared to a corrupted install.
 private val syncMutex = Mutex()
+private val deferredWorkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+private val deferredWorkLock = Any()
+private var deferredWorkerRunning = false
+private var pendingDeferredWork: DeferredMdmWork? = null
+
+private data class DeferredMdmWork(
+    val policy: PolicyResponse,
+    val authority: InstallAuthorityIdentity,
+)
 
 /**
  * Combined heartbeat + policy sync: policy fetch/cache/evaluate, app allowlist + kiosk
@@ -80,7 +95,10 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
     val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
 
-    val freshPolicy = fetchPolicy(api)
+    val fetchedPolicy = fetchPolicy(api)
+    // A transport success is not authority to replace the accepted local policy. In particular,
+    // never let a corrupt/newer-incompatible response or a revision rollback reopen a device.
+    val freshPolicy = fetchedPolicy?.takeIf { acceptFetchedPolicy(it) }
     if (freshPolicy != null) {
         // Real server contact just succeeded - the offline override's whole job (bridging the gap
         // until the device can hear from the server again) is done, so let real policy reassert
@@ -94,9 +112,6 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
         // KidVpnService reads this cached value directly (it never talks to the network itself for
         // policy) - see DnsFilterEngine.resolveUpstream.
         mdm.dnsUpstreamProvider(freshPolicy.dnsUpstreamProvider)
-        // Only actually re-fetches the (potentially 100k+ domain) full list if the version token
-        // changed - see DnsFilterEngine's doc comment.
-        DnsFilterEngine.refreshIfNeeded(context, api, freshPolicy.dnsFilterVersion)
         // Only ever dispatched off a genuinely fresh fetch, never the cached fallback below - the
         // cached policy blob can still hold a `pendingCommand` from a past cycle that's already
         // been delivered and consumed server-side, and replaying it from cache while offline would
@@ -108,7 +123,7 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
         // there's no reason to.
         freshPolicy.packagesToUninstall.forEach { AppInstaller.uninstallSilently(context, it) }
     }
-    val policy = freshPolicy ?: mdm.kidModePolicy()?.let { decodeCachedPolicy(it) }
+    val policy = freshPolicy ?: cachedPolicy()
 
     val reason = if (OfflineOverride.isActive() || mdm.restrictionsPaused()) LockReason.NONE else {
         KidModeEnforcer.evaluate(policy, Calendar.getInstance())
@@ -116,6 +131,32 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
     mdm.lockReason(reason)
 
     val permissionResults = AppEnforcer.apply(context, policy)
+    // Provisioning's ready gate consumes observed enforcement outcomes through this narrow seam.
+    // No-op for normally-running devices with no setup operation.
+    if (freshPolicy != null) recordMandatorySetupResult(context, permissionResults)
+    val enforcementControls = AppEnforcer.lastControlResults()
+    val desiredLockTaskPackages = AppEnforcer.lastDesiredLockTaskPackages()
+    val observedLockTaskMode = AppEnforcer.observedLockTaskMode(context)
+    val controlFailures = permissionResults
+        .filter { it.outcome !in setOf("applied", "unchanged", "not_applicable") }
+        .map { com.kidslauncher.mdm.server.dto.ControlFailure("${it.packageName}:${it.permission}", it.detail) }
+        .toMutableList()
+    enforcementControls
+        .filter { it.outcome !in setOf("applied", "unchanged", "not_applicable") }
+        .forEach { controlFailures += com.kidslauncher.mdm.server.dto.ControlFailure(
+            it.control, it.detail ?: "desired=${it.desired}, observed=${it.observed ?: "unavailable"}",
+        ) }
+    val kioskConverged = if (desiredLockTaskPackages.isEmpty()) {
+        observedLockTaskMode == "none"
+    } else {
+        observedLockTaskMode in setOf("locked", "pinned")
+    }
+    if (!kioskConverged) {
+        controlFailures += com.kidslauncher.mdm.server.dto.ControlFailure(
+            "lock_task_mode",
+            "desired=${if (desiredLockTaskPackages.isEmpty()) "none" else "managed"}, observed=$observedLockTaskMode",
+        )
+    }
 
     // A `ring`/`locate` command means the admin explicitly wants to know where the device is right
     // now, worth the cost of an active GPS/network fix - every other sync (the background chain,
@@ -126,44 +167,149 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
 
     // Best-effort - a failed report must never affect the lock decision above.
     try {
-        api.sendStatus(
+        val response = api.sendStatus(
             StatusReportRequest(
                 lockReason = reason.name,
-                kioskEngaged = mdm.kioskEnabled(),
+                kioskEngaged = observedLockTaskMode in setOf("locked", "pinned"),
                 installedApps = collectInstalledApps(context),
                 appVersion = BuildConfig.VERSION_NAME,
                 appVersionCode = BuildConfig.VERSION_CODE,
                 offlineOverrideUsed = mdm.offlineOverrideUsedPendingReport(),
                 location = currentLocationReport(context, dpm, admin, forceFreshLocation),
                 usageAccessGranted = AppGroups.hasUsageAccess(context),
+                usageAccessState = if (AppGroups.hasUsageAccess(context)) "available" else "unavailable",
+                usageAccounting = "usage_events_foreground_best_effort",
                 appGroupUsage = AppGroups.usageReport(context, policy),
                 permissionResults = permissionResults,
+                enforcementControls = enforcementControls,
+                desiredLockTaskPackages = desiredLockTaskPackages,
+                observedLockTaskMode = observedLockTaskMode,
+                sdkInt = Build.VERSION.SDK_INT,
+                abiList = Build.SUPPORTED_ABIS.toList(),
+                buildFingerprint = Build.FINGERPRINT,
+                // A desired revision becomes applied only after every mandatory control reports a
+                // converged result; failures remain explicit rather than producing a false green.
+                // Setup policies may intentionally withhold normal controls; never acknowledge
+                // their revision as applied before the provisioning state is explicitly active.
+                lastAppliedPolicyRevision = freshPolicy?.policyRevision?.takeIf {
+                    freshPolicy.policyState == "active" && controlFailures.isEmpty()
+                },
+                controlFailures = controlFailures,
             )
         )
+        if (!response.isSuccessful) {
+            Log.w(LOG_TAG, "Status report rejected: HTTP ${response.code()}")
+            return@withLock freshPolicy != null
+        }
         // The report just landed, so this doesn't need to stay pending - if it was never used,
         // this is a harmless false->false write.
         mdm.offlineOverrideUsedPendingReport(false)
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         Log.w(LOG_TAG, "Status report failed", e)
     }
 
-    checkForTrackedAppUpdates(context, api)
-    reportBlockedDnsEvents(context, api)
+    // Large APK transfers, DNS-list parsing and telemetry are deliberately detached from the
+    // short control path above. A policy/command wake must never wait behind them.
+    if (freshPolicy != null) {
+        requestDeferredMdmWork(context.applicationContext, freshPolicy, serverUrl)
+    }
 
     return freshPolicy != null
+}
+
+/** One coalesced bulk lane. It cannot hold [syncMutex] or create one queued coroutine per wake. */
+private fun requestDeferredMdmWork(
+    context: Context,
+    policy: PolicyResponse,
+    serverUrl: String,
+) {
+    val authority = currentInstallAuthorityIdentity(context, serverUrl) ?: return
+    val launchWorker = synchronized(deferredWorkLock) {
+        // Keep only the newest accepted policy/authority. A same-origin re-enrollment therefore
+        // replaces, rather than queues behind, work authenticated for the old generation.
+        pendingDeferredWork = DeferredMdmWork(policy, authority)
+        if (deferredWorkerRunning) false else {
+            deferredWorkerRunning = true
+            true
+        }
+    }
+    if (launchWorker) deferredWorkScope.launch {
+        try {
+            while (true) {
+                val work = synchronized(deferredWorkLock) {
+                    pendingDeferredWork?.also { pendingDeferredWork = null }.also {
+                        if (it == null) deferredWorkerRunning = false
+                    }
+                } ?: return@launch
+                try {
+                    performDeferredMdmWork(context, work)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "Deferred MDM work failed", e)
+                }
+            }
+        } finally {
+            synchronized(deferredWorkLock) {
+                // The normal empty-queue exit clears this while holding the same lock, closing
+                // the race where a new wake could otherwise strand pending work behind us.
+                if (deferredWorkerRunning) deferredWorkerRunning = false
+            }
+        }
+    }
+}
+
+private suspend fun performDeferredMdmWork(context: Context, work: DeferredMdmWork) {
+    // A queued wake is inert after re-enrollment, even when the server origin did not change.
+    if (currentInstallAuthorityIdentity(context, work.authority.canonicalServer) != work.authority) return
+    // Parent evidence is latency-sensitive and must not sit behind APK transfers.
+    reportParentEvents(context, work.authority)
+    val api = currentApiForAuthority(context, work.authority) ?: return
+    DnsFilterEngine.refreshIfNeeded(context, api, work.policy.dnsFilterVersion)
+    if (currentInstallAuthorityIdentity(context, work.authority.canonicalServer) != work.authority) return
+    checkForTrackedAppUpdates(context, api)
+}
+
+private data class AuthorizedMdmApi(val api: MdmApi, val serverUrl: String)
+
+/** Reads a fresh bearer only while it still belongs to [authority]. */
+private fun currentApiForAuthority(
+    context: Context,
+    authority: InstallAuthorityIdentity,
+): AuthorizedMdmApi? {
+    val credentials = BootState.credentials(context) ?: return null
+    if (currentInstallAuthorityIdentity(context, credentials.serverUrl) != authority) return null
+    return AuthorizedMdmApi(createMdmApi(credentials.serverUrl, credentials.deviceToken), credentials.serverUrl)
 }
 
 /** Drains whatever [KidVpnService] has queued via [BlockedEventLog] since the last successful
  * report - best-effort, same as the status report above; only clears the queue once the server
  * call actually succeeds, so a failed report doesn't silently lose events. */
-private suspend fun reportBlockedDnsEvents(context: Context, api: MdmApi) {
-    val events = BlockedEventLog.drain(context)
-    if (events.isEmpty()) return
+private suspend fun reportParentEvents(context: Context, authority: InstallAuthorityIdentity) {
+    val snapshotApi = currentApiForAuthority(context, authority) ?: return
+    val batch = BlockedEventLog.snapshot(context, snapshotApi.serverUrl) ?: return
+    if (batch.events.isEmpty()) return
+    if (batch.identity != QueueIdentity(authority.canonicalServer, authority.enrollmentGeneration)) return
+    // Re-read both authority and bearer after snapshotting, so a re-enrollment cannot post a new
+    // generation's batch using a stale token captured by an earlier sync.
+    val dispatchApi = currentApiForAuthority(context, authority) ?: return
     try {
-        api.sendDnsEvents(events)
-        BlockedEventLog.clearReported(context, events.size)
+        val response = dispatchApi.api.sendParentEvents(
+            com.kidslauncher.mdm.server.dto.ParentEventBatch(batch.events),
+        )
+        if (response.isSuccessful) {
+            val result = response.body() ?: return
+            BlockedEventLog.applyResult(
+                context, batch.identity, batch.events.mapTo(HashSet()) { it.eventId },
+                result.acceptedEventIds.toSet(), result.rejectedEvents,
+            )
+        } else {
+            Log.w(LOG_TAG, "Parent event report failed: HTTP ${response.code()}")
+        }
     } catch (e: Exception) {
-        Log.w(LOG_TAG, "Blocked-DNS-event report failed", e)
+        if (e is CancellationException) throw e
+        Log.w(LOG_TAG, "Parent event report failed", e)
     }
 }
 
@@ -182,36 +328,97 @@ internal suspend fun dispatchPendingCommand(
     pending: PendingCommand?,
 ) {
     if (pending == null || !dpm.isDeviceOwnerApp(context.packageName)) return
+    val credentials = BootState.credentials(context) ?: return
+    val server = CommandLedger.canonicalServer(credentials.serverUrl) ?: return
+    val generation = credentials.enrollmentGeneration
+    val uuid = pending.commandUuid
+    if (uuid.isNullOrBlank()) {
+        // Restored SQLite ids can collide. Do not perform destructive legacy work.
+        if (pending.command !in setOf("ring", "stop_ring", "lock", "locate")) return
+        dispatchLegacyCommand(context, api, dpm, admin, pending)
+        return
+    }
+    if (CommandLedger.find(context, server, generation, uuid) != null) {
+        retryCommandResults(context, api, server, generation)
+        return
+    }
 
-    when (pending.command) {
-        "ring" -> {
-            LocateCommands.ring(context)
-            reportCommandResult(api, pending.id, success = true, message = "ringing")
+    val accepted = CommandLedger.Record(
+        server, generation, pending.id, uuid, pending.command, pending.expiresAt, "accepted",
+    )
+    CommandLedger.put(context, accepted) // durable receipt before any effect
+    if (!reportCommandResult(api, pending.id, uuid, "accepted", success = true, message = null)) {
+        // The server's phase machine requires receipt first; defer rather than falsely claiming
+        // execution or performing an action it may no longer authorize.
+        return
+    }
+    // From here until the terminal write, a process death leaves an honest unknown outcome rather
+    // than replaying an action whose effect may already have happened.
+    CommandLedger.put(context, accepted.copy(state = "unknown", success = false, message = "interrupted during execution"))
+
+    val (success, message) = when (pending.command) {
+        "ring" -> { LocateCommands.ring(context); true to "ringing" }
+        "stop_ring" -> { LocateCommands.stopRingAndRestore(context); true to "stopped" }
+        "lock" -> LocateCommands.lock(dpm, admin).let { it to if (it) "locked" else "failed to lock" }
+        "locate" -> true to "attached to next report"
+        // No live wipe: server currently lacks authenticated time and enrollment-generation fields.
+        "wipe" -> false to "unsupported: destructive authorization cannot be established"
+        else -> false to "unsupported command"
+    }
+    CommandLedger.put(
+        context,
+        accepted.copy(state = if (success) "executed" else "failed", success = success, message = message),
+    )
+    retryCommandResults(context, api, server, generation)
+}
+
+private suspend fun dispatchLegacyCommand(
+    context: Context,
+    api: MdmApi,
+    dpm: DevicePolicyManager,
+    admin: ComponentName,
+    pending: PendingCommand,
+) {
+    val (success, message) = when (pending.command) {
+        "ring" -> { LocateCommands.ring(context); true to "ringing" }
+        "stop_ring" -> { LocateCommands.stopRingAndRestore(context); true to "stopped" }
+        "lock" -> LocateCommands.lock(dpm, admin).let { it to if (it) "locked" else "failed to lock" }
+        "locate" -> true to "attached to next report"
+        else -> false to "unsupported command"
+    }
+    reportCommandResult(api, pending.id, null, "executed", success, message)
+}
+
+private suspend fun retryCommandResults(context: Context, api: MdmApi, server: String, generation: String?) {
+    CommandLedger.pendingResults(context, server, generation).forEach { record ->
+        val phase = if (record.state == "accepted") "accepted" else "executed"
+        if (reportCommandResult(api, record.id, record.uuid, phase, record.success ?: false, record.message)) {
+            CommandLedger.put(context, record.copy(state = "reported"))
         }
-
-        "stop_ring" -> {
-            LocateCommands.stopRingAndRestore(context)
-            reportCommandResult(api, pending.id, success = true, message = "stopped")
-        }
-
-        "lock" -> {
-            val ok = LocateCommands.lock(dpm, admin)
-            reportCommandResult(api, pending.id, ok, if (ok) "locked" else "failed to lock")
-        }
-
-        "wipe" -> LocateCommands.wipe(dpm, admin)
-
-        "locate" -> reportCommandResult(api, pending.id, success = true, message = "attached to next report")
-
-        else -> Log.w(LOG_TAG, "Unknown pending command: ${pending.command}")
     }
 }
 
-private suspend fun reportCommandResult(api: MdmApi, commandId: Long, success: Boolean, message: String?) {
+private suspend fun reportCommandResult(
+    api: MdmApi,
+    commandId: Long,
+    commandUuid: String?,
+    phase: String,
+    success: Boolean,
+    message: String?,
+): Boolean {
     try {
-        api.sendCommandResult(CommandResultRequest(commandId, success, message))
+        val response = api.sendCommandResult(
+            CommandResultRequest(commandId, commandUuid, phase, success, message),
+        )
+        if (!response.isSuccessful) {
+            Log.w(LOG_TAG, "Command result rejected for id=$commandId: HTTP ${response.code()}")
+            return false
+        }
+        return true
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         Log.w(LOG_TAG, "Failed to report command result for id=$commandId", e)
+        return false
     }
 }
 
@@ -244,7 +451,7 @@ internal suspend fun currentLocationReport(
  * self-update, which is why it's always processed last (see the reordering below): installing an
  * update over the running app can get this process SIGKILLed the moment [AppInstaller] commits
  * that session, and everything after that point in this function (any other app still queued in
- * this loop, [reportBlockedDnsEvents] back in [performMdmSync]) would simply never run this cycle.
+ * this loop, [reportParentEvents] back in [performMdmSync]) would simply never run this cycle.
  * A committed [android.content.pm.PackageInstaller] session is handled by the OS from that point
  * on regardless of whether this process survives, so every other app's install is safe to have
  * already been kicked off first - it isn't reverted just because we don't stick around to see the
@@ -273,14 +480,53 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi) {
 
     val (launcherUpdates, otherUpdates) = updates.partition { it.isLauncher }
     val state = TrackedAppUpdateState.load()
+    AppInstaller.reconcileOwnedOperations(context)
     for (update in otherUpdates + launcherUpdates) {
+        val releaseId = update.releaseId
+        if (releaseId.isNullOrBlank()) {
+            Log.w(LOG_TAG, "Skipping ${update.name}: legacy update has no immutable release_id")
+            continue
+        }
+        val manifest = try {
+            api.getVerifiedReleaseManifest(update.id, releaseId).body()
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "Skipping ${update.name}: release manifest unavailable", e)
+            null
+        } ?: continue
+        val verifiedRelease = VerifiedRelease(
+            releaseId = manifest.releaseId,
+            packageName = manifest.packageName,
+            versionCode = manifest.versionCode,
+            signerSha256 = manifest.signerSha256,
+            minSdk = manifest.minSdk,
+            supportedAbis = manifest.nativeAbis.toSet(),
+            files = manifest.files.map { VerifiedReleaseFile(it.role, it.name, it.size, it.sha256) },
+        )
+        if (manifest.releaseId != releaseId || manifest.files.firstOrNull()?.role != "base" ||
+            manifest.files.any { it.url.isBlank() } ||
+            !verifiedRelease.isComplete()
+        ) {
+            Log.w(LOG_TAG, "Skipping ${update.name}: incomplete immutable release manifest")
+            continue
+        }
         val key = update.id.toString()
         val known = state[key]
-        if (update.releaseTag == known?.lastInstalledTag) {
+        when (known?.operation?.state) {
+            InstallOperationState.DOWNLOADING,
+            InstallOperationState.VERIFIED,
+            InstallOperationState.COMMITTING,
+            InstallOperationState.NEEDS_PARENT_ACTION,
+            InstallOperationState.QUARANTINED -> {
+                Log.i(LOG_TAG, "Skipping ${update.name}: owned operation is ${known.operation.state}")
+                continue
+            }
+            else -> Unit
+        }
+        if (releaseId == known?.lastInstalledReleaseId) {
             continue
         }
         val failedAt = known?.lastFailedAtMs
-        if (update.releaseTag == known?.lastFailedTag &&
+        if (releaseId == known?.lastFailedReleaseId &&
             failedAt != null &&
             System.currentTimeMillis() - failedAt < FAILED_RETRY_BACKOFF_MS
         ) {
@@ -314,11 +560,11 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi) {
             val attempt = "tracked_app_${key}_${System.nanoTime()}"
             // The base APK first, then any split APKs (Google Play) - all installed together in
             // one session by installSilently. Progress is reported across all of them combined.
-            val urls = listOf(update.downloadUrl) + update.splits.map { it.downloadUrl }
+            val urls = manifest.files.map { it.url }
             val apkFiles = urls.mapIndexed { index, _ ->
                 File(context.cacheDir, if (index == 0) "$attempt.apk" else "${attempt}_split$index.apk")
             }
-            val sizes = listOf(update.size) + update.splits.map { it.size }
+            val sizes = manifest.files.map { it.size }
             val progress = DownloadProgress(
                 context, api, update,
                 fileCount = urls.size,
@@ -327,12 +573,15 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi) {
             // Straight from Google Play / GitHub when the server offers it (v0.25.0+), each file
             // checked against the server's copy; any file that can't be done that way comes from
             // the server instead. See DirectDownloader.
-            val direct = directDownloadsFor(api, update, urls.size)
+            val direct = directDownloadsFor(api, update, releaseId, urls.size)
             var downloadFailure: String? = null
             for ((index, url) in urls.withIndex()) {
                 val directFile = direct?.files?.get(index)
                 if (directFile != null &&
-                    downloadDirect(directFile, direct.source, apkFiles[index], progress, index)
+                    downloadDirect(
+                        directFile, direct.source, apkFiles[index], progress, index,
+                        manifest.files[index].size, manifest.files[index].sha256,
+                    )
                 ) {
                     continue
                 }
@@ -343,7 +592,16 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi) {
                     downloadFailure = "Download failed: HTTP ${response.code()} for file ${index + 1} of ${urls.size}"
                     break
                 }
-                copyWithProgressReports(body, apkFiles[index], progress, index)
+                val trustedFile = manifest.files[index]
+                if (!copyWithProgressReports(
+                        body, apkFiles[index], progress, index, trustedFile.size
+                    ) { bytes, digest ->
+                        bytes == trustedFile.size && digest.equals(trustedFile.sha256, ignoreCase = true)
+                    }
+                ) {
+                    downloadFailure = "Downloaded file ${index + 1} did not match immutable manifest"
+                    break
+                }
             }
             if (direct != null) {
                 Log.i(LOG_TAG, "${update.name}: download sources ${progress.sourcesUsed}")
@@ -357,9 +615,16 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi) {
             }
             Log.i(LOG_TAG, "Downloaded ${update.packageName} ${update.releaseTag} (${apkFiles.size} file(s)), installing")
             progress.downloadFinished()
-            AppInstaller.installSilently(
-                context, apkFiles, key, update.name, update.isLauncher, update.releaseTag
-            )
+            when (val result = AppInstaller.installSilently(
+                context, apkFiles, key, update.name, update.isLauncher, update.releaseTag, verifiedRelease,
+                CurrentAssignmentAuthorization(api, update.id, verifiedRelease) {
+                    currentInstallAuthorityIdentity(context, serverUrl)
+                },
+            )) {
+                is InstallStartResult.Committing, is InstallStartResult.UnknownCommitted -> Unit
+                is InstallStartResult.Failed -> reportInstallFailure(api, update.id, result.reason)
+                is InstallStartResult.Ineligible -> reportInstallFailure(api, update.id, result.reason)
+            }
             // Deliberately does NOT clear the in-flight marker here - installSilently's commit()
             // is async, so this attempt is still unresolved until AppInstallReceiver's
             // recordInstalled/recordFailed lands (or the timeout above reclaims it if that
@@ -373,6 +638,13 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi) {
     }
 }
 
+/** Binds installer ownership to 04's canonical origin and opaque persisted enrollment generation. */
+internal fun currentInstallAuthorityIdentity(
+    context: Context,
+    configuredServerUrl: String,
+): InstallAuthorityIdentity? =
+    installAuthorityIdentity(currentSetupAuthority(context), configuredServerUrl)
+
 private const val SOURCE_SERVER = "server"
 
 /** The server's direct links for [update], or null - older server (404), no direct option, or
@@ -380,15 +652,16 @@ private const val SOURCE_SERVER = "server"
 private suspend fun directDownloadsFor(
     api: MdmApi,
     update: TrackedAppUpdate,
+    releaseId: String,
     fileCount: Int,
 ): DirectDownloads? {
     val links = try {
-        api.getDirectDownloads(update.id).body()
+        api.getDirectDownloads(update.id, releaseId).body()
     } catch (e: Exception) {
         Log.i(LOG_TAG, "No direct download links for ${update.name}", e)
         null
     } ?: return null
-    if (links.releaseTag != update.releaseTag || links.files.size != fileCount) {
+    if (links.releaseTag != update.releaseTag || links.releaseId != releaseId || links.files.size != fileCount) {
         Log.i(LOG_TAG, "Direct links for ${update.name} don't match this release, using the server")
         return null
     }
@@ -404,12 +677,15 @@ private suspend fun downloadDirect(
     apkFile: File,
     progress: DownloadProgress,
     fileIndex: Int,
+    maxBytes: Long,
+    expectedSha256: String,
 ): Boolean {
     progress.setSource(source)
     return try {
-        val body = DirectDownloader.open(file) ?: return false
-        val matched = copyWithProgressReports(body, apkFile, progress, fileIndex) { bytes, sha256 ->
-            DirectDownloader.matches(file, bytes, sha256).also {
+        val body = DirectDownloader.open(file, source) ?: return false
+        val matched = copyWithProgressReports(body, apkFile, progress, fileIndex, maxBytes) { bytes, sha256 ->
+            (DirectDownloader.matches(file, bytes, sha256) &&
+                bytes == maxBytes && sha256.equals(expectedSha256, ignoreCase = true)).also {
                 if (!it) Log.w(LOG_TAG, "Direct download of file ${fileIndex + 1} doesn't match the server's copy ($bytes bytes)")
             }
         }
@@ -432,9 +708,10 @@ private suspend fun downloadDirect(
  * server show "Install failed" instead of the row just quietly staying "Not installed". */
 private suspend fun reportInstallFailure(api: MdmApi, trackedAppId: Long, reason: String) {
     try {
-        api.reportInstallProgress(
+        val response = api.reportInstallProgress(
             InstallProgressReport(trackedAppId, percent = 0, failed = true, message = reason)
         )
+        if (!response.isSuccessful) Log.w(LOG_TAG, "Install failure report rejected: HTTP ${response.code()}")
     } catch (e: Exception) {
         Log.w(LOG_TAG, "Failed to report install failure", e)
     }
@@ -542,7 +819,8 @@ private class DownloadProgress(
 
     private suspend fun report(percent: Int) {
         try {
-            api.reportInstallProgress(InstallProgressReport(update.id, percent, source = source))
+            val response = api.reportInstallProgress(InstallProgressReport(update.id, percent, source = source))
+            if (!response.isSuccessful) Log.w(LOG_TAG, "Install progress rejected: HTTP ${response.code()}")
         } catch (e: Exception) {
             Log.w(LOG_TAG, "Failed to report install progress", e)
         }
@@ -557,6 +835,7 @@ private suspend fun copyWithProgressReports(
     apkFile: File,
     progress: DownloadProgress,
     fileIndex: Int,
+    maxBytes: Long,
     verify: (bytes: Long, sha256: String) -> Boolean = { _, _ -> true },
 ): Boolean {
     val contentLength = body.contentLength()
@@ -571,6 +850,7 @@ private suspend fun copyWithProgressReports(
                 output.write(buffer, 0, read)
                 digest.update(buffer, 0, read)
                 bytesRead += read
+                if (bytesRead > maxBytes) return false
                 progress.onProgress(fileIndex, bytesRead, contentLength, fileDone = false)
             }
         }
@@ -626,15 +906,52 @@ private fun collectInstalledApps(context: Context): List<InstalledApp> {
 
 private suspend fun fetchPolicy(api: MdmApi): PolicyResponse? {
     return try {
-        val policy = api.getPolicy().body()
-        if (policy != null) {
-            LauncherPreferences.mdm().kidModePolicy(ServerJson.encodeToString(policy))
+        val response = api.getPolicy()
+        if (!response.isSuccessful) {
+            Log.w(LOG_TAG, "Policy fetch rejected: HTTP ${response.code()}")
+            return null
         }
-        policy
+        response.body()
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         Log.w(LOG_TAG, "Policy fetch failed, falling back to cache", e)
         null
     }
+}
+
+/**
+ * Stores only valid, non-rollback policy. Old servers have no revision/mode capability and keep
+ * their historical behavior; once a revision is present, a lower revision can only be reconciled
+ * by an explicit re-enrollment/epoch flow, not by silently re-authorizing old access.
+ */
+private fun acceptFetchedPolicy(policy: PolicyResponse): Boolean {
+    if (policy.policyRevision != null && policy.policyRevision < 0) {
+        Log.w(LOG_TAG, "Rejected policy with negative revision")
+        return false
+    }
+    if (policy.policyState != null && policy.policyState !in setOf("setup_required", "active")) {
+        Log.w(LOG_TAG, "Rejected policy with unknown state ${policy.policyState}")
+        return false
+    }
+    if (policy.appAccessMode != null && policy.appAccessMode !in setOf(
+            POLICY_ACCESS_ALLOWLIST, POLICY_ACCESS_UNRESTRICTED,
+        )
+    ) {
+        Log.w(LOG_TAG, "Rejected policy with unknown app access mode ${policy.appAccessMode}")
+        return false
+    }
+
+    val mdm = LauncherPreferences.mdm()
+    val identity = policyAuthorityIdentity(mdm.serverUrl(), mdm.deviceToken())
+    val sameAuthority = acceptedPolicyAuthorityIdentity() == identity
+    val previous = if (sameAuthority) mdm.kidModePolicy()?.let(::decodeCachedPolicy) else null
+    PolicyAuthorityRules.rejection(previous, policy, sameAuthority)?.let { reason ->
+        Log.w(LOG_TAG, "Rejected $reason; explicit re-enrollment reconciliation is required")
+        return false
+    }
+    mdm.kidModePolicy(ServerJson.encodeToString(policy))
+    saveAcceptedPolicyAuthorityIdentity(identity)
+    return true
 }
 
 private fun decodeCachedPolicy(json: String): PolicyResponse? {
@@ -654,7 +971,13 @@ private fun decodeCachedPolicy(json: String): PolicyResponse? {
  * correct while the pause is being turned ON, but wrong the moment it's turned back OFF).
  */
 fun cachedPolicy(): PolicyResponse? =
-    LauncherPreferences.mdm().kidModePolicy()?.let { decodeCachedPolicy(it) }
+    LauncherPreferences.mdm().let { mdm ->
+        if (acceptedPolicyAuthorityIdentity() != policyAuthorityIdentity(mdm.serverUrl(), mdm.deviceToken())) {
+            null
+        } else {
+            mdm.kidModePolicy()?.let { decodeCachedPolicy(it) }
+        }
+    }
 
 /**
  * Re-checks the bedtime/screen-time lock decision against the last-cached policy and the
@@ -668,7 +991,7 @@ fun cachedPolicy(): PolicyResponse? =
  */
 fun reevaluateLockReasonFromCache(context: Context) {
     val mdm = LauncherPreferences.mdm()
-    val policy = mdm.kidModePolicy()?.let { decodeCachedPolicy(it) }
+    val policy = cachedPolicy()
     val reason = if (OfflineOverride.isActive() || mdm.restrictionsPaused()) LockReason.NONE else {
         KidModeEnforcer.evaluate(policy, Calendar.getInstance())
     }

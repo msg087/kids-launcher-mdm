@@ -41,10 +41,6 @@ class WifiNetworksActivity : UIObjectActivity() {
     /** Non-null exactly while a connect attempt (including its poll loop) is in flight. */
     private var connectingSsid: String? = null
 
-    /** True only if this screen itself turned Location on - so onDestroy knows to turn it back
-     * off rather than clobbering a setting the parent already had on for their own reasons. */
-    private var locationEnabledByUs = false
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -58,14 +54,6 @@ class WifiNetworksActivity : UIObjectActivity() {
         dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         admin = ComponentName(this, MdmDeviceAdminReceiver::class.java)
 
-        // WifiManager's scan/config APIs hard-require Location to be on system-wide, independent
-        // of any app permission - see QuickControls.isLocationEnabled's doc comment. Silently
-        // enabled here (no Settings, no dialog) only for this screen's lifetime.
-        if (!QuickControls.isLocationEnabled(this)) {
-            QuickControls.setLocationEnabled(dpm, admin, true)
-            locationEnabledByUs = true
-        }
-
         adapter = WifiNetworkAdapter(onConnect = ::onNetworkTapped, onForget = ::onForgetTapped)
         binding.wifiNetworksList.layoutManager = LinearLayoutManager(this)
         binding.wifiNetworksList.adapter = adapter
@@ -76,9 +64,6 @@ class WifiNetworksActivity : UIObjectActivity() {
     override fun onDestroy() {
         super.onDestroy()
         handler.removeCallbacksAndMessages(null)
-        if (locationEnabledByUs) {
-            QuickControls.setLocationEnabled(dpm, admin, false)
-        }
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -105,15 +90,20 @@ class WifiNetworksActivity : UIObjectActivity() {
     private fun scan() {
         binding.wifiNetworksStatusMessage.text = getString(R.string.wifi_networks_scanning)
         binding.wifiNetworksStatusMessage.visibility = View.VISIBLE
-        QuickControls.scanWifiNetworks(this, dpm, admin) { networks ->
+        QuickControls.scanWifiNetworks(this, dpm, admin) { result ->
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                adapter.submitList(networks)
-                if (networks.isEmpty()) {
-                    binding.wifiNetworksStatusMessage.text = getString(R.string.wifi_networks_empty)
-                    binding.wifiNetworksStatusMessage.visibility = View.VISIBLE
-                } else {
-                    binding.wifiNetworksStatusMessage.visibility = View.GONE
+                when (result) {
+                    is QuickControls.WifiScanResult.Success -> {
+                        adapter.submitList(result.networks)
+                        if (result.networks.isEmpty()) {
+                            binding.wifiNetworksStatusMessage.text = getString(R.string.wifi_networks_empty)
+                            binding.wifiNetworksStatusMessage.visibility = View.VISIBLE
+                        } else {
+                            binding.wifiNetworksStatusMessage.visibility = View.GONE
+                        }
+                    }
+                    else -> showScanUnavailable(result)
                 }
             }
         }
@@ -169,23 +159,46 @@ class WifiNetworksActivity : UIObjectActivity() {
 
     private fun pollForConnection(ssid: String, elapsedMs: Long) {
         if (connectingSsid != ssid) return
-        QuickControls.scanWifiNetworks(this, dpm, admin) { networks ->
+        QuickControls.scanWifiNetworks(this, dpm, admin) { result ->
             runOnUiThread {
                 if (isFinishing || isDestroyed || connectingSsid != ssid) return@runOnUiThread
-                val connected = networks.any { it.ssid == ssid && it.isConnected }
-                if (connected) {
-                    adapter.submitList(networks)
-                    finishConnectAttempt(ssid, connected = true)
-                } else if (elapsedMs + CONNECT_POLL_INTERVAL_MS >= CONNECT_TIMEOUT_MS) {
-                    finishConnectAttempt(ssid, connected = false)
-                } else {
-                    handler.postDelayed(
-                        { pollForConnection(ssid, elapsedMs + CONNECT_POLL_INTERVAL_MS) },
-                        CONNECT_POLL_INTERVAL_MS,
-                    )
+                when (result) {
+                    is QuickControls.WifiScanResult.Success -> {
+                        val connected = result.networks.any { it.ssid == ssid && it.isConnected }
+                        if (connected) {
+                            adapter.submitList(result.networks)
+                            finishConnectAttempt(ssid, connected = true)
+                        } else if (elapsedMs + CONNECT_POLL_INTERVAL_MS >= CONNECT_TIMEOUT_MS) {
+                            finishConnectAttempt(ssid, connected = false)
+                        } else {
+                            handler.postDelayed(
+                                { pollForConnection(ssid, elapsedMs + CONNECT_POLL_INTERVAL_MS) },
+                                CONNECT_POLL_INTERVAL_MS,
+                            )
+                        }
+                    }
+                    else -> {
+                        finishConnectAttempt(ssid, connected = false)
+                        showScanUnavailable(result)
+                    }
                 }
             }
         }
+    }
+
+    private fun showScanUnavailable(result: QuickControls.WifiScanResult) {
+        adapter.submitList(emptyList())
+        binding.wifiNetworksStatusMessage.setText(
+            when (result) {
+                QuickControls.WifiScanResult.WifiDisabled -> R.string.wifi_networks_wifi_disabled
+                QuickControls.WifiScanResult.LocationDisabled -> R.string.wifi_networks_location_disabled
+                QuickControls.WifiScanResult.PermissionDenied -> R.string.wifi_networks_permission_denied
+                QuickControls.WifiScanResult.Throttled -> R.string.wifi_networks_scan_throttled
+                QuickControls.WifiScanResult.Unavailable -> R.string.wifi_networks_scan_unavailable
+                is QuickControls.WifiScanResult.Success -> return
+            },
+        )
+        binding.wifiNetworksStatusMessage.visibility = View.VISIBLE
     }
 
     private fun finishConnectAttempt(ssid: String, connected: Boolean) {

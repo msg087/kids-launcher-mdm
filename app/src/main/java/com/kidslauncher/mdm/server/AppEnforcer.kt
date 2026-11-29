@@ -1,6 +1,7 @@
 package com.kidslauncher.mdm.server
 
 import android.app.admin.DevicePolicyManager
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,6 +14,7 @@ import android.os.UserManager
 import android.telecom.TelecomManager
 import android.util.Log
 import com.kidslauncher.mdm.server.dto.PolicyResponse
+import com.kidslauncher.mdm.server.dto.EnforcementControlResult
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import kotlinx.serialization.encodeToString
 import com.kidslauncher.mdm.ui.HomeActivity
@@ -93,13 +95,16 @@ internal fun controllablePackages(context: Context): List<String> {
  */
 fun canLaunchChildApp(context: Context, packageName: String): Boolean {
     return try {
+        // A native provisioning handoff may have granted Device Owner but still be waiting for
+        // an initial policy/control observation. Do not turn that gap into unrestricted Home.
+        val setup = setupReadiness(context)
+        if (!setup.childUsePermitted) return false
         reevaluateLockReasonFromCache(context)
         if (LauncherPreferences.mdm().lockReason() != LockReason.NONE) return false
         if (OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return true
 
         val policy = cachedPolicy()
-        val allowed = policy?.allowlist?.takeIf { it.isNotEmpty() }
-        if (allowed != null && packageName !in allowed) return false
+        if (!PolicyAccessDecision.from(policy).allows(packageName)) return false
         if (packageName in AppGroups.evaluate(context, policy).blockedPackages) return false
         !context.packageManager.isPackageSuspended(packageName)
     } catch (_: Exception) {
@@ -167,16 +172,116 @@ internal fun homeProviderPackages(pm: PackageManager): Set<String> {
 }
 
 /**
- * Suspends/unsuspends installed apps to match [PolicyResponse.allowlist] (null/empty means no
- * restriction - nothing suspended) and the app groups ([AppGroups] - suspend only), and - only when the server says so via
+     * Suspends/unsuspends installed apps to match the shared [PolicyAccessDecision] and app groups
+     * ([AppGroups] - suspend only), and - only when the server says so via
  * [PolicyResponse.kioskDesired] - pins the device to the allowed packages via Android's Device
  * Owner lock-task API, plus the WiFi/Bluetooth radio restrictions below. Only acts when this app
  * is device owner - a no-op otherwise, so it's safe to ship before the phone is actually
  * re-provisioned.
  */
 object AppEnforcer {
+    private const val MAX_CONTROL_RESULTS = 100
+    private val controlResults = ArrayDeque<EnforcementControlResult>()
+    @Volatile private var desiredLockTaskPackages: List<String> = emptyList()
+    @Volatile private var lastObservedLockTaskMode: String? = null
+
+    @Synchronized
+    private fun beginControlResults() {
+        controlResults.clear()
+        desiredLockTaskPackages = emptyList()
+    }
+
+    @Synchronized
+    private fun recordControl(result: EnforcementControlResult) {
+        if (controlResults.size < MAX_CONTROL_RESULTS) controlResults.addLast(result)
+        if (result.outcome != "applied") {
+            ManagementEventProducer.offer(
+                ManagementEventCandidate(
+                    type = ManagementEventCandidate.Type.POLICY_APPLY_FAILED,
+                    control = result.control,
+                    reason = "${result.outcome}: ${result.detail ?: result.observed ?: result.desired}",
+                )
+            )
+        }
+    }
+
+    @Synchronized
+    fun lastControlResults(): List<EnforcementControlResult> = controlResults.toList()
+
+    /**
+     * Re-reads the small set of setup-critical DPM facts after [apply]. A READY transition must
+     * never be inferred merely because a policy was fetched: package and lock-task setters can be
+     * refused without throwing. This deliberately does not require the launcher to be selected as
+     * the current default HOME handler; Android's provisioning wizard has not necessarily yielded
+     * HOME yet, and making that a prerequisite would deadlock compliance setup.
+     *
+     * @return a stable failed-control code, or null when the observed setup controls converge.
+     */
+    internal fun mandatorySetupFailure(context: Context, policy: PolicyResponse?): String? {
+        val rejected = lastControlResults().firstOrNull {
+            it.outcome !in setOf("applied", "unchanged", "not_applicable")
+        }
+        if (rejected != null) return "${rejected.control}:${rejected.outcome}"
+
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        if (!dpm.isDeviceOwnerApp(context.packageName)) return "device_owner_missing"
+
+        val requiredPolicy = policy ?: return null
+        val access = PolicyAccessDecision.from(requiredPolicy)
+        if (!requiredPolicy.kioskDesired || access.unrestricted || access.allowedPackages.isEmpty()) {
+            return null
+        }
+        return try {
+            val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
+            if (context.packageName !in dpm.getLockTaskPackages(admin)) {
+                "lock_task_packages_unverified"
+            } else {
+                val expectedFeatures = if (LauncherPreferences.mdm().lockReason() != LockReason.NONE) {
+                    LOCKED_LOCK_TASK_FEATURES
+                } else {
+                    requiredPolicy.lockTaskFeatures.toInt()
+                }
+                if (dpm.getLockTaskFeatures(admin) != expectedFeatures) {
+                    "lock_task_features_unverified"
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            "lock_task_state_unreadable"
+        }
+    }
+
+    fun lastDesiredLockTaskPackages(): List<String> = desiredLockTaskPackages
+
+    /** Android's observed state, distinct from configured packages or a requested kiosk flag. */
+    fun observedLockTaskMode(context: Context): String = try {
+        when ((context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).lockTaskModeState) {
+            ActivityManager.LOCK_TASK_MODE_LOCKED -> "locked"
+            ActivityManager.LOCK_TASK_MODE_PINNED -> "pinned"
+            else -> "none"
+        }
+    } catch (e: Exception) {
+        "unavailable"
+    }
+
+    private fun recordManagementState(context: Context) {
+        val observed = observedLockTaskMode(context)
+        val prior = lastObservedLockTaskMode
+        lastObservedLockTaskMode = observed
+        if (prior != null && prior != observed) {
+            ManagementEventProducer.offer(
+                ManagementEventCandidate(
+                    type = ManagementEventCandidate.Type.MANAGEMENT_STATE_CHANGED,
+                    control = "lock_task_mode",
+                    reason = "$prior->$observed",
+                )
+            )
+        }
+    }
 
     fun apply(context: Context, policy: PolicyResponse?): List<com.kidslauncher.mdm.server.dto.PermissionResult> {
+        beginControlResults()
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (!dpm.isDeviceOwnerApp(context.packageName)) {
             return PermissionPolicyEnforcer.apply(context, policy?.permissionPolicy)
@@ -184,11 +289,12 @@ object AppEnforcer {
         val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
 
         // While a locally-entered offline override is active, or a parent has flipped the manual
-        // "pause all restrictions" kill-switch in Settings, treat the device exactly as if the
-        // server sent no policy at all - every branch below already means "fully open" for a null
-        // policy (no allowlist, kiosk not desired, WiFi/Bluetooth "open"), so this reuses the same
-        // code path rather than duplicating an "unlock everything" special case.
+        // "pause all restrictions" kill-switch in Settings, deliberately open the device. A null
+        // policy without one of those local escape hatches is instead protected setup; package
+        // enforcement distinguishes those two cases below.
         val overrideActive = OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()
+        // An override deliberately opens the device. In contrast, no accepted policy is protected
+        // setup: no optional package is authorized until an active/legacy policy arrives.
         val effectivePolicy = if (overrideActive) null else policy
 
         enforceDefaultHome(dpm, admin, context)
@@ -223,6 +329,7 @@ object AppEnforcer {
         applySideloadRestriction(dpm, admin, blockSideloading = !overrideActive)
 
         applyBrowserPolicy(dpm, admin, context, locked = !overrideActive)
+        recordManagementState(context)
 
         // Permission denials/grants are distinct from schedule/visibility restrictions: an
         // offline override never temporarily lifts an explicit parent runtime denial. Hardware
@@ -235,7 +342,7 @@ object AppEnforcer {
 
     /**
      * Brings every [controllablePackages] entry to one of three states: **hidden + suspended** when
-     * it's off [PolicyResponse.allowlist] (null/empty allowlist = nothing is), **suspended only**
+     * it's off the shared [PolicyAccessDecision], **suspended only**
      * when it's allowed but in a currently-blocked app group ([groupBlocked], see [AppGroups]) -
      * the icon stays, greyed out, and Android shows its "can't open" dialog - or **normal**. The
      * default dialer gets no exception: a parent can pause "Phone" like any other app.
@@ -247,14 +354,20 @@ object AppEnforcer {
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (!dpm.isDeviceOwnerApp(context.packageName)) return
         val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
-        val allowedPackages = effectivePolicy?.allowlist?.takeIf { it.isNotEmpty() }?.toSet()
+        val access = if (effectivePolicy == null &&
+            (OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused())
+        ) {
+            PolicyAccessDecision(protectedSetup = false, unrestricted = true, allowedPackages = emptySet())
+        } else {
+            PolicyAccessDecision.from(effectivePolicy)
+        }
         val ownPackage = context.packageName
         val pm = context.packageManager
 
         for (packageName in controllablePackages(context)) {
             if (packageName == ownPackage) continue
 
-            val notAllowed = allowedPackages != null && packageName !in allowedPackages
+            val notAllowed = !access.allows(packageName)
             // The Play Store is only ever paused, never hidden (v0.58.1): hiding also stops its
             // background service, which games like Toca Boca need to fetch their game data -
             // confirmed live, it sat on its loading spinner until the Play Store was usable. Paused,
@@ -283,21 +396,50 @@ object AppEnforcer {
             if (shouldBeSuspended != currentlySuspended) {
                 try {
                     val notSuspended = dpm.setPackagesSuspended(admin, arrayOf(packageName), shouldBeSuspended)
-                    if (!notSuspended.isNullOrEmpty()) {
+                    val observed = try { pm.isPackageSuspended(packageName) } catch (_: Exception) { null }
+                    if (!notSuspended.isNullOrEmpty() || observed != shouldBeSuspended) {
                         Log.w(LOG_TAG, "Platform refused to ${if (shouldBeSuspended) "suspend" else "unsuspend"} $packageName (setPackagesSuspended)")
+                        recordControl(EnforcementControlResult(
+                            control = "package_suspension", desired = "$packageName=$shouldBeSuspended",
+                            outcome = "refused", observed = observed?.toString(),
+                            detail = "failed_packages=${notSuspended?.joinToString()}",
+                        ))
+                    } else {
+                        recordControl(EnforcementControlResult(
+                            control = "package_suspension", desired = "$packageName=$shouldBeSuspended",
+                            outcome = "applied", observed = observed?.toString(),
+                        ))
                     }
                 } catch (e: Exception) {
                     Log.w(LOG_TAG, "Failed to ${if (shouldBeSuspended) "suspend" else "unsuspend"} $packageName", e)
+                    recordControl(EnforcementControlResult(
+                        "package_suspension", "$packageName=$shouldBeSuspended", "failed",
+                        detail = e.message ?: e.javaClass.simpleName,
+                    ))
                 }
             }
             if (shouldBeHidden != currentlyHidden) {
                 try {
                     val hiddenOk = dpm.setApplicationHidden(admin, packageName, shouldBeHidden)
-                    if (!hiddenOk) {
+                    val observed = dpm.isApplicationHidden(admin, packageName)
+                    if (!hiddenOk || observed != shouldBeHidden) {
                         Log.w(LOG_TAG, "Platform refused to ${if (shouldBeHidden) "hide" else "unhide"} $packageName (setApplicationHidden)")
+                        recordControl(EnforcementControlResult(
+                            control = "package_hidden", desired = "$packageName=$shouldBeHidden",
+                            outcome = "refused", observed = observed.toString(),
+                        ))
+                    } else {
+                        recordControl(EnforcementControlResult(
+                            control = "package_hidden", desired = "$packageName=$shouldBeHidden",
+                            outcome = "applied", observed = observed.toString(),
+                        ))
                     }
                 } catch (e: Exception) {
                     Log.w(LOG_TAG, "Failed to ${if (shouldBeHidden) "hide" else "unhide"} $packageName", e)
+                    recordControl(EnforcementControlResult(
+                        "package_hidden", "$packageName=$shouldBeHidden", "failed",
+                        detail = e.message ?: e.javaClass.simpleName,
+                    ))
                 }
             }
         }
@@ -340,9 +482,11 @@ object AppEnforcer {
     ) {
         val mdm = LauncherPreferences.mdm()
         val ownPackage = context.packageName
-        val allowedPackages = effectivePolicy?.allowlist?.takeIf { it.isNotEmpty() }?.toSet()
+        val access = PolicyAccessDecision.from(effectivePolicy)
+        val allowedPackages = access.allowedPackages.takeIf { !access.unrestricted }
         val screenLocked = effectivePolicy != null && mdm.lockReason() != LockReason.NONE
-        val shouldEngageKiosk = screenLocked || (allowedPackages != null && effectivePolicy?.kioskDesired == true)
+        val shouldEngageKiosk = screenLocked || (allowedPackages != null && allowedPackages.isNotEmpty() &&
+            effectivePolicy?.kioskDesired == true)
         val lockTaskFeatures =
             if (screenLocked) LOCKED_LOCK_TASK_FEATURES.toLong() else effectivePolicy?.lockTaskFeatures ?: 0
         val pinnedPackages =
@@ -352,8 +496,18 @@ object AppEnforcer {
             try {
                 dpm.setLockTaskPackages(admin, emptyArray())
                 mdm.kioskEnabled(false)
+                desiredLockTaskPackages = emptyList()
+                val observed = dpm.getLockTaskPackages(admin).toList()
+                recordControl(EnforcementControlResult(
+                    "lock_task_packages", "[]",
+                    if (observed.isEmpty()) "applied" else "refused",
+                    observed = observed.joinToString(),
+                ))
             } catch (e: Exception) {
                 Log.w(LOG_TAG, "Failed to unpin kiosk state", e)
+                recordControl(EnforcementControlResult(
+                    "lock_task_packages", "[]", "failed", detail = e.message ?: e.javaClass.simpleName,
+                ))
             }
             return
         }
@@ -380,9 +534,23 @@ object AppEnforcer {
 
         try {
             dpm.setLockTaskPackages(admin, pinnedPackages.toTypedArray())
-            mdm.kioskEnabled(true)
+            desiredLockTaskPackages = pinnedPackages.sorted()
+            val observed = dpm.getLockTaskPackages(admin).toSet()
+            val configured = pinnedPackages.all { it in observed }
+            // This says only that configuration was accepted. observedLockTaskMode reports the
+            // distinct runtime NONE/PINNED/LOCKED state to the status payload.
+            mdm.kioskEnabled(configured)
+            recordControl(EnforcementControlResult(
+                "lock_task_packages", pinnedPackages.sorted().joinToString(),
+                if (configured) "applied" else "refused",
+                observed = observed.sorted().joinToString(),
+            ))
         } catch (e: Exception) {
             Log.w(LOG_TAG, "Failed to pin kiosk packages", e)
+            recordControl(EnforcementControlResult(
+                "lock_task_packages", pinnedPackages.sorted().joinToString(), "failed",
+                detail = e.message ?: e.javaClass.simpleName,
+            ))
         }
     }
 
@@ -417,7 +585,12 @@ object AppEnforcer {
         repeat(2) { attempt ->
             try {
                 dpm.setLockTaskFeatures(admin, features)
-                if (dpm.getLockTaskFeatures(admin) == features) return true
+                if (dpm.getLockTaskFeatures(admin) == features) {
+                    recordControl(EnforcementControlResult(
+                        "lock_task_features", features.toString(), "applied", observed = features.toString(),
+                    ))
+                    return true
+                }
                 Log.w(
                     LOG_TAG,
                     "setLockTaskFeatures didn't verify on attempt ${attempt + 1} " +
@@ -427,6 +600,10 @@ object AppEnforcer {
                 Log.w(LOG_TAG, "setLockTaskFeatures threw on attempt ${attempt + 1}", e)
             }
         }
+        recordControl(EnforcementControlResult(
+            "lock_task_features", features.toString(), "refused",
+            observed = try { dpm.getLockTaskFeatures(admin).toString() } catch (_: Exception) { null },
+        ))
         return false
     }
 
@@ -666,6 +843,10 @@ object AppEnforcer {
         if (!dpm.isDeviceOwnerApp(context.packageName)) return
         if (packageName == context.packageName) return
         if (packageName in bootExemptPackages(context)) return
+        // Package callbacks include headless/system updates too. The periodic path deliberately
+        // never acts on those packages; keep this path identical rather than turning an OEM
+        // dependency into a one-off suspension hazard.
+        if (packageName !in controllablePackages(context)) return
         // Package install/update callbacks converge permission overrides without waiting for the
         // next server heartbeat. The policy is locally cached and therefore works offline too.
         PermissionPolicyEnforcer.enforcePackage(
@@ -675,10 +856,16 @@ object AppEnforcer {
         )
         if (OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return
 
-        val allowedPackages = cachedPolicy()?.allowlist?.takeIf { it.isNotEmpty() }?.toSet() ?: return
-        if (packageName in allowedPackages) return
+        if (PolicyAccessDecision.from(cachedPolicy()).allows(packageName)) return
 
         val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
+        ManagementEventProducer.offer(
+            ManagementEventCandidate(
+                type = ManagementEventCandidate.Type.UNAUTHORIZED_PACKAGE_OBSERVED,
+                packageName = packageName,
+                reason = "package-added outside accepted policy",
+            )
+        )
         try {
             val notSuspended = dpm.setPackagesSuspended(admin, arrayOf(packageName), true)
             if (!notSuspended.isNullOrEmpty()) {

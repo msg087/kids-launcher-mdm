@@ -33,7 +33,9 @@ private val lockedCheckMutex = Mutex()
  */
 suspend fun performLockedCheck(context: Context, reportLocation: Boolean) = lockedCheckMutex.withLock {
     val credentials = BootState.credentials(context) ?: return@withLock
-    TsnetClient.connectFromPreferences(context)
+    if (BootState.usesPrivateTransport(credentials)) {
+        TsnetClient.connectFromPreferences(context)
+    }
 
     val api = createMdmApi(credentials.serverUrl, credentials.deviceToken)
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager

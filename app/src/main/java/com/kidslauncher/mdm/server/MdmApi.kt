@@ -3,6 +3,8 @@ package com.kidslauncher.mdm.server
 import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
 import com.kidslauncher.mdm.server.dto.PlaySignInRequest
 import com.kidslauncher.mdm.server.dto.PlaySignInResponse
+import com.kidslauncher.mdm.server.dto.ParentEventBatch
+import com.kidslauncher.mdm.server.dto.ParentEventBatchResult
 import com.kidslauncher.mdm.server.dto.BrowserHistoryUpload
 import com.kidslauncher.mdm.server.dto.CommandResultRequest
 import com.kidslauncher.mdm.server.dto.DirectDownloads
@@ -18,9 +20,11 @@ import com.kidslauncher.mdm.server.dto.LockedReportRequest
 import com.kidslauncher.mdm.server.dto.PolicyResponse
 import com.kidslauncher.mdm.server.dto.StatusReportRequest
 import com.kidslauncher.mdm.server.dto.TrackedAppUpdate
+import com.kidslauncher.mdm.server.dto.VerifiedReleaseManifest
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody
@@ -34,6 +38,7 @@ import retrofit2.http.Path
 import retrofit2.http.Query
 import retrofit2.http.Streaming
 import retrofit2.http.Url
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /** Shared JSON config for both Retrofit and the cached-policy preference blob. The server's JSON
@@ -96,8 +101,17 @@ interface MdmApi {
     /** Links straight to Google Play / GitHub for tracked app [id]'s live release - see
      * [DirectDownloads]. 404 when there's no direct option (older server, manual upload, or the
      * source said no); the caller then downloads the server's copy. */
-    @GET("api/devices/apps/{id}/direct")
-    suspend fun getDirectDownloads(@Path("id") id: Long): Response<DirectDownloads>
+    @GET("api/devices/apps/{id}/releases/{releaseId}/direct")
+    suspend fun getDirectDownloads(
+        @Path("id") id: Long,
+        @Path("releaseId") releaseId: String,
+    ): Response<DirectDownloads>
+
+    @GET("api/devices/apps/{id}/releases/{releaseId}/manifest")
+    suspend fun getVerifiedReleaseManifest(
+        @Path("id") id: Long,
+        @Path("releaseId") releaseId: String,
+    ): Response<VerifiedReleaseManifest>
 
     /** Fire-and-forget from the caller's side (see [InstallProgressReport]'s own doc comment) -
      * called on a throttled schedule during [downloadTrackedApp], not on every chunk. */
@@ -111,6 +125,9 @@ interface MdmApi {
 
     @POST("api/devices/dns-events")
     suspend fun sendDnsEvents(@Body events: List<DnsEventReport>): Response<Unit>
+
+    @POST("api/devices/events")
+    suspend fun sendParentEvents(@Body events: ParentEventBatch): Response<ParentEventBatchResult>
 
     /** [url] is [TrackedAppUpdate.downloadUrl] as sent by the server (e.g.
      * "/api/devices/apps/5/download") - a per-app path, since there can be many tracked apps
@@ -146,21 +163,27 @@ interface MdmApi {
  * standalone Tailscale app - falls back to the device's normal network path (plain internet
  * routing, whatever that resolves to) if tsnet hasn't connected yet, same as before this existed. */
 fun createMdmApi(baseUrl: String, token: String? = null): MdmApi {
+    val origin = baseUrl.toHttpUrl()
     val clientBuilder = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
 
     TsnetClient.proxy()?.let { clientBuilder.proxy(it) }
 
-    if (token != null) {
-        clientBuilder.addInterceptor { chain ->
-            chain.proceed(
-                chain.request().newBuilder()
-                    .header("Authorization", "Bearer $token")
-                    .build()
-            )
+    clientBuilder.addInterceptor { chain ->
+        val request = chain.request()
+        val target = request.url
+        if (!target.isHttps || target.host != origin.host || target.port != origin.port ||
+            target.scheme != origin.scheme || target.username.isNotEmpty() || target.password.isNotEmpty()
+        ) {
+            throw IOException("Management request outside configured HTTPS origin")
         }
+        chain.proceed(if (token == null) request else request.newBuilder()
+            .header("Authorization", "Bearer $token")
+            .build())
     }
 
     val normalizedBaseUrl = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"

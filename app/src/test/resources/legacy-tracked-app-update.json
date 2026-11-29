@@ -1,0 +1,9 @@
+{
+  "id": 42,
+  "name": "Legacy app",
+  "package_name": "org.example.app",
+  "release_tag": "1.4.0@9001",
+  "download_url": "/api/devices/apps/42/download",
+  "is_launcher": false,
+  "splits": []
+}

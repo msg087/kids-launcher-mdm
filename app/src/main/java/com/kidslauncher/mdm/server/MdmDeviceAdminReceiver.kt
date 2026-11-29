@@ -39,11 +39,9 @@ class MdmDeviceAdminReceiver : DeviceAdminReceiver() {
             PersistableBundle::class.java,
         )
 
-        // goAsync() keeps this receiver's process alive long enough for the enroll network call
-        // to finish - a plain unscoped coroutine launch here risks the process being torn down
-        // the moment this callback returns, since DeviceAdminReceiver callbacks follow the same
-        // short-lived-broadcast-receiver lifecycle as any other BroadcastReceiver.
-        val pendingResult = goAsync()
-        applyNativeProvisioningExtrasOnce(context, bundle) { pendingResult.finish() }
+        // A receiver records the durable requested transition and returns. Long network work is
+        // resumed by the runtime reconciliation entry point, rather than extending this broadcast
+        // with goAsync() beyond Android's bounded receiver lifetime.
+        applyNativeProvisioningExtrasOnce(context, bundle)
     }
 }

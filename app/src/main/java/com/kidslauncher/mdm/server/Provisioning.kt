@@ -1,75 +1,29 @@
 package com.kidslauncher.mdm.server
 
-import android.content.Context
 import android.app.admin.DevicePolicyManager
-import android.util.AtomicFile
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.PackageManager
 import android.os.PersistableBundle
-import android.util.Log
+import android.util.AtomicFile
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.server.dto.EnrollRequest
+import com.kidslauncher.mdm.server.dto.PermissionResult
+import com.kidslauncher.mdm.server.dto.PolicyResponse
 import com.kidslauncher.mdm.server.dto.ProvisioningExtras
-import java.io.File
-import java.io.IOException
-import org.json.JSONObject
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import com.kidslauncher.mdm.ui.HomeActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
 
-private const val LOG_TAG = "Provisioning"
-
-/**
- * Saves the server URL/Tailscale key and enrolls in one shot from a [ProvisioningExtras] -
- * shared by [com.kidslauncher.mdm.server.MdmDeviceAdminReceiver.onProfileProvisioningComplete]
- * (Android's native zero-touch flow) and the in-app QR scanner (for devices like GrapheneOS where
- * that native flow has no trigger at all), so there is exactly one enroll code path regardless of
- * how Device Owner was granted - by this point it already has been, either way.
- *
- * Must be called off the main thread - [TsnetClient.connectFromPreferences] blocks (up to 30s)
- * establishing the tailnet connection before the enroll call runs. This is deliberate, not just a
- * blocking-call accident: a `server_url` on the `*.ts.net` domain is only resolvable *through*
- * that connection - [createMdmApi] silently falls back to the device's normal (public) DNS/network
- * path if tsnet hasn't connected yet, which can never resolve a MagicDNS hostname and previously
- * surfaced as a confusing "can't resolve host" failure on the very first scan, before tsnet had
- * any chance to come up at all.
- */
-suspend fun applyProvisioningExtras(context: Context, extras: ProvisioningExtras): Result<Unit> {
-    val mdm = LauncherPreferences.mdm()
-    mdm.serverUrl(extras.serverUrl)
-    if (extras.tailscaleAuthKey.isNotBlank()) {
-        mdm.tailscaleAuthKey(extras.tailscaleAuthKey)
-    }
-
-    // No-ops immediately if no auth key is configured (nothing to connect) or a connection from
-    // earlier already exists - safe to call unconditionally rather than checking either case here.
-    SetupDiagnostics.record(context, "Preparing enrollment connection")
-    val tailnetIp = TsnetClient.connectFromPreferences(context)
-    if (extras.tailscaleAuthKey.isNotBlank() && tailnetIp == null && !TsnetClient.connected) {
-        Log.w(LOG_TAG, "Tailnet connection failed or timed out before enroll attempt")
-    }
-
-    return try {
-        SetupDiagnostics.record(context, "Contacting enrollment endpoint")
-        val response = createMdmApi(extras.serverUrl).enroll(EnrollRequest(extras.enrollmentCode))
-        val body = response.body()
-        if (response.isSuccessful && body != null) {
-            mdm.deviceToken(body.deviceToken)
-            mdm.enrolled(true)
-            SetupDiagnostics.record(context, "Enrollment accepted (HTTP ${response.code()})")
-            startListenerAfterEnrollment(context)
-            Result.success(Unit)
-        } else {
-            SetupDiagnostics.record(context, "Enrollment rejected (HTTP ${response.code()})")
-            Result.failure(EnrollmentHttpError(response.code()))
-        }
-    } catch (e: Exception) {
-        SetupDiagnostics.record(context, "Enrollment connection failed: ${e.javaClass.simpleName}")
-        Result.failure(e)
-    }
-}
-
-private class EnrollmentHttpError(val status: Int) : Exception("HTTP $status")
+private const val SETUP_FILE = "setup-operation.json"
+private val provisioningMutex = Mutex()
 
 @Volatile
 var enrollmentListenerDeferred = false
@@ -81,103 +35,329 @@ fun startListenerAfterEnrollment(context: Context) {
         enrollmentListenerDeferred = false
     } catch (_: android.app.ForegroundServiceStartNotAllowedException) {
         enrollmentListenerDeferred = true
-        SetupDiagnostics.record(context, "Android deferred background service; retry on Home")
+        SetupDiagnostics.record(context, "listener_deferred")
     }
 }
 
-private val nativeEnrollment = Mutex()
-private fun pendingFile(context: Context) = AtomicFile(File(context.noBackupFilesDir, "pending-setup.json"))
+private fun setupFile(context: Context) = AtomicFile(File(context.noBackupFilesDir, SETUP_FILE))
 
-/** Some wizards deliver the QR bundle only to the mode activity. Keep it in private,
- * credential-protected, non-backed-up storage until Android grants Device Owner. */
-@Synchronized
-fun rememberProvisioningExtras(context: Context, bundle: PersistableBundle?) {
-    val extras = ProvisioningExtras.fromAdminExtrasBundle(bundle) ?: return
-    val pending = pendingFile(context)
-    try {
-        val stream = pending.startWrite()
-        try {
-            val data = JSONObject().put("server_url", extras.serverUrl)
-                .put("tailscale_auth_key", extras.tailscaleAuthKey)
-                .put("enrollment_code", extras.enrollmentCode)
-                .put("saved", System.currentTimeMillis())
-            stream.write(data.toString().toByteArray(Charsets.UTF_8))
-            pending.finishWrite(stream)
-        } catch (e: Exception) {
-            pending.failWrite(stream)
-            throw e
-        }
-    } catch (_: IOException) {
-        SetupDiagnostics.record(context, "Could not save setup handoff")
-    }
-}
-
-@Synchronized
-private fun forgetPending(context: Context) = pendingFile(context).delete()
-
-@Synchronized
-private fun readPending(context: Context): ProvisioningExtras? {
-    val file = pendingFile(context)
-    if (!file.baseFile.exists()) return null
-    return try {
-        val data = JSONObject(file.readFully().toString(Charsets.UTF_8))
-        if (System.currentTimeMillis() - data.getLong("saved") > 30 * 60_000L) {
-            forgetPending(context)
-            SetupDiagnostics.record(context, "Saved enrollment code expired; scan a fresh QR")
-            null
-        } else ProvisioningExtras(data.getString("server_url"), data.getString("tailscale_auth_key"), data.getString("enrollment_code"))
+/** Private, AtomicFile-backed operation journal. noBackupFilesDir keeps bootstrap secrets out of
+ * Android backup; diagnostics deliberately receive only stable reason codes. */
+private object SetupStore {
+    @Synchronized
+    fun read(context: Context): SetupOperation? = try {
+        val file = setupFile(context)
+        if (!file.baseFile.exists()) return null
+        val value = JSONObject(file.readFully().toString(Charsets.UTF_8))
+        SetupOperation(
+            serverUrl = value.getString("server_url"),
+            enrollmentCode = value.getString("enrollment_code"),
+            tailscaleAuthKey = value.optString("tailscale_auth_key"),
+            recoveryProof = value.getString("recovery_proof"),
+            savedAtMs = value.getLong("saved_at_ms"),
+            phase = SetupPhase.valueOf(value.getString("phase")),
+            failureCode = value.optString("failure_code").ifBlank { null },
+            deviceId = value.takeIf { it.has("device_id") }?.getLong("device_id"),
+            deviceToken = value.optString("device_token").ifBlank { null },
+            // Generation is an opaque server string. In particular, do not coerce old numeric
+            // state written by pre-C1 builds into a current authority claim.
+            enrollmentGeneration = (value.opt("enrollment_generation") as? String)?.ifBlank { null },
+            deviceTokenFingerprint = value.optString("device_token_fingerprint").ifBlank { null },
+            policyRevision = value.takeIf { it.has("policy_revision") }?.getLong("policy_revision"),
+            mandatoryControl = value.optString("mandatory_control").ifBlank { null },
+        )
     } catch (_: Exception) {
-        SetupDiagnostics.record(context, "Could not read saved setup handoff")
+        SetupDiagnostics.record(context, "setup_state_unreadable")
         null
     }
+
+    @Synchronized
+    fun write(context: Context, operation: SetupOperation) {
+        try {
+            val out = setupFile(context).startWrite()
+            try {
+                val json = JSONObject()
+                    .put("server_url", operation.serverUrl)
+                    .put("enrollment_code", operation.enrollmentCode)
+                    .put("tailscale_auth_key", operation.tailscaleAuthKey)
+                    .put("recovery_proof", operation.recoveryProof)
+                    .put("saved_at_ms", operation.savedAtMs)
+                    .put("phase", operation.phase.name)
+                    .putOpt("failure_code", operation.failureCode)
+                    .putOpt("device_id", operation.deviceId)
+                    .putOpt("device_token", operation.deviceToken)
+                    .putOpt("enrollment_generation", operation.enrollmentGeneration)
+                    .putOpt("device_token_fingerprint", operation.deviceTokenFingerprint)
+                    .putOpt("policy_revision", operation.policyRevision)
+                    .putOpt("mandatory_control", operation.mandatoryControl)
+                out.write(json.toString().toByteArray(Charsets.UTF_8))
+                setupFile(context).finishWrite(out)
+            } catch (e: Exception) {
+                setupFile(context).failWrite(out)
+                throw e
+            }
+        } catch (_: IOException) {
+            SetupDiagnostics.record(context, "setup_state_write_failed")
+        }
+    }
+}
+
+/** Read-only projection for setup/recovery UI (prompt 10 integration seam). */
+fun setupReadiness(context: Context): SetupReadiness {
+    val operation = SetupStore.read(context) ?: return SetupReadiness(
+        SetupPhase.RECOVERY, SetupAction.SCAN_NEW_QR, false, failedControl = "missing_bootstrap",
+    )
+    val owner = context.getSystemService(DevicePolicyManager::class.java)
+        .isDeviceOwnerApp(context.packageName)
+    return if (operation.phase == SetupPhase.READY && !owner) {
+        SetupLifecycle.failed(operation, "owner_not_verified").readiness()
+    } else operation.readiness()
 }
 
 /**
- * Entry point for Android's native QR/zero-touch flow specifically. On Android 12+ the same
- * admin extras bundle reaches this app twice - once via [ProvisioningComplianceActivity]
- * (`ADMIN_POLICY_COMPLIANCE`) and once via
- * [MdmDeviceAdminReceiver.onProfileProvisioningComplete] - and which one fires (or whether both
- * do) varies by Android version and OEM setup wizard. Enrolling twice with the same single-use
- * enrollment code would race two device tokens. Serialize attempts, skip a completed enrollment,
- * and leave the saved handoff available to Home after a transient failure or process restart.
+ * Current local authority for sibling runtime consumers (06/07/08).
  *
- * Fire-and-forget on [Dispatchers.IO] - callers are a setup-wizard-blocking activity and a
- * broadcast receiver, neither of which should wait out [TsnetClient]'s up-to-30s connect. [onDone]
- * runs after the attempt either way (or immediately if skipped), for the receiver's `goAsync()`.
+ * The pair is `(canonicalHttpsOrigin, opaqueEnrollmentGeneration)`. It never contains a bearer
+ * token. A value is available only after a verified READY transition, while this package remains
+ * Device Owner and the currently stored bearer still matches the enrolled operation's fingerprint.
  */
+fun currentSetupAuthority(context: Context): Pair<String, String>? {
+    val operation = SetupStore.read(context) ?: return null
+    val generation = operation.enrollmentGeneration?.takeIf { it.isNotBlank() } ?: return null
+    val fingerprint = operation.deviceTokenFingerprint ?: return null
+    val token = LauncherPreferences.mdm().deviceToken()?.takeIf { it.isNotBlank() } ?: return null
+    val owner = context.getSystemService(DevicePolicyManager::class.java)
+        .isDeviceOwnerApp(context.packageName)
+    if (operation.phase != SetupPhase.READY || operation.deviceId == null || !owner ||
+        SetupLifecycle.tokenFingerprint(token) != fingerprint
+    ) return null
+    val origin = SetupLifecycle.canonicalHttpsOrigin(operation.serverUrl) ?: return null
+    return origin to generation
+}
+
+/** Validates and atomically replaces a bootstrap handoff before any network request is allowed. */
+fun rememberProvisioningExtras(context: Context, bundle: PersistableBundle?) {
+    val extras = ProvisioningExtras.fromAdminExtrasBundle(bundle) ?: return
+    val operation = SetupLifecycle.bootstrap(
+        extras.serverUrl, extras.enrollmentCode, extras.tailscaleAuthKey, System.currentTimeMillis(),
+    )
+    if (operation == null) {
+        SetupDiagnostics.record(context, "invalid_bootstrap")
+        return
+    }
+    SetupStore.write(context, reuseIncompleteOperation(context, operation) ?: operation)
+}
+
+/** In-app QR callers use this after parser validation. */
+suspend fun applyProvisioningExtras(context: Context, extras: ProvisioningExtras): Result<Unit> {
+    val operation = SetupLifecycle.bootstrap(
+        extras.serverUrl, extras.enrollmentCode, extras.tailscaleAuthKey, System.currentTimeMillis(),
+    ) ?: return Result.failure(IllegalArgumentException("invalid setup handoff"))
+    SetupStore.write(context, reuseIncompleteOperation(context, operation) ?: operation)
+    return reconcileProvisioningNow(context.applicationContext)
+}
+
+/** Duplicate callbacks retain their recovery proof; a fresh handoff replaces completed authority. */
+private fun reuseIncompleteOperation(context: Context, replacement: SetupOperation): SetupOperation? =
+    SetupStore.read(context)?.takeIf {
+        it.phase != SetupPhase.READY &&
+            it.serverUrl == replacement.serverUrl &&
+            it.enrollmentCode == replacement.enrollmentCode
+    }
+
+/** Candidate runtime entry point for prompt 06: invoke after boot/network restoration. */
+fun reconcileProvisioning(context: Context): Job =
+    CoroutineScope(Dispatchers.IO).launch { reconcileProvisioningNow(context.applicationContext) }
+
+private suspend fun reconcileProvisioningNow(context: Context): Result<Unit> =
+    provisioningMutex.withLock { reconcileProvisioningLocked(context) }
+
+private suspend fun reconcileProvisioningLocked(context: Context): Result<Unit> {
+    var operation = SetupStore.read(context)
+        ?: return Result.failure(IllegalStateException("missing setup handoff"))
+    if (SetupLifecycle.expired(operation, System.currentTimeMillis()) && operation.deviceToken == null) {
+        operation = SetupLifecycle.failed(operation, "bootstrap_expired")
+        SetupStore.write(context, operation)
+        SetupDiagnostics.record(context, "bootstrap_expired")
+        return Result.failure(IllegalStateException("bootstrap expired"))
+    }
+    val owner = context.getSystemService(DevicePolicyManager::class.java)
+        .isDeviceOwnerApp(context.packageName)
+    if (!owner) {
+        SetupStore.write(context, operation.copy(phase = SetupPhase.WAITING_FOR_OWNER))
+        SetupDiagnostics.record(context, "waiting_for_device_owner")
+        return Result.failure(IllegalStateException("not device owner"))
+    }
+    if (operation.deviceToken == null) {
+        operation = operation.copy(phase = SetupPhase.ENROLLING, failureCode = null)
+        SetupStore.write(context, operation)
+        val mdm = LauncherPreferences.mdm()
+        mdm.serverUrl(operation.serverUrl)
+        if (operation.tailscaleAuthKey.isNotBlank()) mdm.tailscaleAuthKey(operation.tailscaleAuthKey)
+        try {
+            // Private transport is optional: connection failure must not make ordinary HTTPS
+            // impossible. createMdmApi selects tsnet only if it is actually available.
+            if (operation.tailscaleAuthKey.isNotBlank()) TsnetClient.connectFromPreferences(context)
+            val response = createMdmApi(operation.serverUrl).enroll(
+                EnrollRequest(operation.enrollmentCode, operation.recoveryProof),
+            )
+            val body = response.body()
+            if (!response.isSuccessful || body == null) {
+                val code = if (response.code() in listOf(400, 401, 403, 404, 410)) "enrollment_rejected" else "enrollment_server_error"
+                operation = SetupLifecycle.failed(operation, code)
+                SetupStore.write(context, operation)
+                SetupDiagnostics.record(context, code)
+                return Result.failure(EnrollmentHttpError(response.code()))
+            }
+            // Persist issued bearer evidence before preferences; a restart can repeat this exact
+            // idempotent request using recovery_proof if it dies between either durable write.
+            operation = SetupLifecycle.enrollmentAccepted(operation, body.deviceId, body.deviceToken, body.enrollmentGeneration)
+            SetupStore.write(context, operation)
+            mdm.deviceToken(body.deviceToken)
+            mdm.enrolled(true)
+            BootState.mirror(context)
+            BootState.recordEnrollmentGeneration(context, body.enrollmentGeneration)
+            startListenerAfterEnrollment(context)
+        } catch (e: Exception) {
+            SetupStore.write(context, SetupLifecycle.failed(operation, "enrollment_network"))
+            SetupDiagnostics.record(context, "enrollment_network")
+            return Result.failure(e)
+        }
+    } else if (!LauncherPreferences.mdm().enrolled()) {
+        LauncherPreferences.mdm().deviceToken(operation.deviceToken)
+        LauncherPreferences.mdm().enrolled(true)
+        BootState.mirror(context)
+        BootState.recordEnrollmentGeneration(context, operation.enrollmentGeneration)
+    }
+
+    SetupStore.write(context, operation.copy(phase = SetupPhase.FETCHING_INITIAL_POLICY, failureCode = null))
+    val policyFetched = performMdmSync(context)
+    if (!policyFetched || cachedPolicy() == null) {
+        SetupStore.write(context, SetupLifecycle.failed(operation, "initial_policy_unavailable"))
+        SetupDiagnostics.record(context, "initial_policy_unavailable")
+        return Result.failure(IllegalStateException("initial policy unavailable"))
+    }
+    return completeMandatorySetup(context, cachedPolicy())
+}
+
+/** Finishes a fresh-policy setup attempt only after observed control, owner, and HOME evidence. */
+private fun completeMandatorySetup(context: Context, acceptedPolicy: PolicyResponse?): Result<Unit> {
+    var operation = SetupStore.read(context)
+        ?: return Result.failure(IllegalStateException("setup operation missing"))
+    if (operation.phase == SetupPhase.RECOVERY) {
+        return Result.failure(IllegalStateException("mandatory control was refused"))
+    }
+    val policy = acceptedPolicy ?: run {
+        SetupDiagnostics.record(context, "initial_policy_unavailable")
+        return Result.failure(IllegalStateException("accepted policy missing"))
+    }
+    if (policy.policyState == "setup_required") {
+        operation = operation.copy(
+            phase = SetupPhase.APPLYING_MANDATORY_CONTROLS,
+            failureCode = null,
+            mandatoryControl = "server_setup_required",
+        )
+        SetupStore.write(context, operation)
+        SetupDiagnostics.record(context, "server_setup_required")
+        return Result.failure(IllegalStateException("server still requires setup"))
+    }
+    val mandatoryFailure = AppEnforcer.mandatorySetupFailure(context, policy)
+    if (mandatoryFailure != null) {
+        operation = operation.copy(
+            phase = SetupPhase.APPLYING_MANDATORY_CONTROLS,
+            failureCode = null,
+            mandatoryControl = mandatoryFailure,
+        )
+        SetupStore.write(context, operation)
+        SetupDiagnostics.record(context, "mandatory_control_refused")
+        return Result.failure(IllegalStateException("mandatory control was not observed"))
+    }
+    // AppEnforcer ran inside performMdmSync against the freshly fetched policy. Re-check owner
+    // afterwards so a stale preference can never convert an unmanaged launcher into READY.
+    if (!context.getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(context.packageName)) {
+        SetupStore.write(context, SetupLifecycle.failed(operation, "owner_not_verified"))
+        SetupDiagnostics.record(context, "owner_not_verified")
+        return Result.failure(IllegalStateException("device owner lost"))
+    }
+    if (!homeComponentIsUsable(context)) {
+        operation = operation.copy(
+            phase = SetupPhase.APPLYING_MANDATORY_CONTROLS,
+            failureCode = null,
+            mandatoryControl = "home_component_unavailable",
+        )
+        SetupStore.write(context, operation)
+        SetupDiagnostics.record(context, "home_component_unavailable")
+        return Result.failure(IllegalStateException("home component unavailable"))
+    }
+    SetupStore.write(
+        context,
+        SetupLifecycle.readyAfterMandatoryControls(operation, policy.policyRevision),
+    )
+    BlockedEventLog.refreshAuthority(context)
+    SetupDiagnostics.record(context, "setup_ready")
+    return Result.success(Unit)
+}
+
+private class EnrollmentHttpError(val status: Int) : Exception("HTTP $status")
+
+/**
+ * HOME must be an enabled, direct-boot-aware component of this package before setup is READY.
+ * We intentionally do not require it to be the *currently selected* default HOME handler: during
+ * admin-integrated provisioning the wizard still owns that handoff, so requiring it here creates
+ * an unfinishable compliance loop.
+ */
+private fun homeComponentIsUsable(context: Context): Boolean = try {
+    context.packageManager.getActivityInfo(
+        ComponentName(context, HomeActivity::class.java),
+        PackageManager.MATCH_DIRECT_BOOT_AWARE or PackageManager.MATCH_DIRECT_BOOT_UNAWARE,
+    ).let { it.enabled && it.directBootAware }
+} catch (_: Exception) {
+    false
+}
+
+/**
+ * Narrow integration seam for policy enforcement (prompt 05). The enforcement owner reports
+ * observed mandatory control outcomes here; setup does not infer success from desired policy.
+ */
+internal fun recordMandatorySetupResult(context: Context, results: List<PermissionResult>) {
+    val current = SetupStore.read(context) ?: return
+    if (current.phase !in setOf(SetupPhase.FETCHING_INITIAL_POLICY, SetupPhase.APPLYING_MANDATORY_CONTROLS)) return
+    if (cachedPolicy()?.policyState == "setup_required") {
+        SetupStore.write(
+            context,
+            current.copy(
+                phase = SetupPhase.APPLYING_MANDATORY_CONTROLS,
+                failureCode = null,
+                mandatoryControl = "server_setup_required",
+            ),
+        )
+        return
+    }
+    val permissionFailure = results.firstOrNull {
+        it.outcome !in setOf("applied", "unchanged", "not_applicable")
+    }
+    val controlFailure = AppEnforcer.mandatorySetupFailure(context, cachedPolicy())
+    val updated = if (permissionFailure == null && controlFailure == null) {
+        current.copy(phase = SetupPhase.APPLYING_MANDATORY_CONTROLS, mandatoryControl = null)
+    } else {
+        current.copy(
+            phase = SetupPhase.APPLYING_MANDATORY_CONTROLS,
+            failureCode = null,
+            mandatoryControl = controlFailure ?: "${permissionFailure!!.packageName}:${permissionFailure.permission}",
+        )
+    }
+    SetupStore.write(context, updated)
+    if (permissionFailure != null || controlFailure != null) {
+        SetupDiagnostics.record(context, "mandatory_control_refused")
+    }
+}
+
+/** Native callbacks only persist and request reconciliation; receivers never own unbounded work. */
 fun applyNativeProvisioningExtrasOnce(
     context: Context,
     bundle: PersistableBundle?,
     onDone: () -> Unit = {},
 ) {
-    val appContext = context.applicationContext
-    rememberProvisioningExtras(appContext, bundle)
-    CoroutineScope(Dispatchers.IO).launch {
-        try {
-            nativeEnrollment.withLock {
-                if (LauncherPreferences.mdm().enrolled()) {
-                    forgetPending(appContext)
-                    return@withLock
-                }
-                val extras = readPending(appContext) ?: ProvisioningExtras.fromAdminExtrasBundle(bundle)
-                if (extras == null) {
-                    if (bundle != null) SetupDiagnostics.record(appContext, "QR handoff missing enrollment fields")
-                    return@withLock
-                }
-                if (!appContext.getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(appContext.packageName)) {
-                    SetupDiagnostics.record(appContext, "Waiting for Android to grant Device Owner")
-                    return@withLock
-                }
-                val outcome = applyProvisioningExtras(appContext, extras)
-                val error = outcome.exceptionOrNull()
-                if (outcome.isSuccess || (error is EnrollmentHttpError && error.status == 401)) {
-                    forgetPending(appContext)
-                }
-            }
-        } catch (e: Exception) {
-            SetupDiagnostics.record(appContext, "Setup handoff failed: ${e.javaClass.simpleName}")
-        } finally {
-            onDone()
-        }
-    }
+    rememberProvisioningExtras(context.applicationContext, bundle)
+    reconcileProvisioning(context.applicationContext).invokeOnCompletion { onDone() }
 }

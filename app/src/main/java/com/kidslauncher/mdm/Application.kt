@@ -20,6 +20,7 @@ import com.kidslauncher.mdm.server.AppEnforcer
 import com.kidslauncher.mdm.server.BootState
 import com.kidslauncher.mdm.server.startListenerAfterEnrollment
 import com.kidslauncher.mdm.server.KidVpnService
+import com.kidslauncher.mdm.server.installManagementEventQueueBinding
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.preferences.migratePreferencesToNewVersion
 import com.kidslauncher.mdm.preferences.resetPreferences
@@ -181,6 +182,9 @@ class Application : android.app.Application() {
         val preferences = PreferenceManager.getDefaultSharedPreferences(this)
         LauncherPreferences.init(preferences, this.resources)
         launcherPreferencesReady = true
+        // The producer stays non-durable by design; its candidates enter the
+        // one identity-bound durable queue only after preferences are usable.
+        installManagementEventQueueBinding(this)
 
         // Try to restore old preferences
         migratePreferencesToNewVersion(this)

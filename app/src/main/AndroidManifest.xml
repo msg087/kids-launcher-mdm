@@ -81,7 +81,8 @@
 
     <application
         android:name=".Application"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/management_data_extraction"
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -246,14 +247,16 @@
                 android:value="Device management command channel (remote ring/lock/locate)" />
         </service>
 
-        <!-- LOCKED_BOOT_COMPLETED is a protected broadcast only the OS can send, so this needn't
-             be exported - same reasoning as PackageReplacedReceiver below. -->
+        <!-- Boot-complete broadcasts are protected and only the OS can send, so this needn't be
+              exported. LOCKED_BOOT_COMPLETED restores pre-unlock reachability; BOOT_COMPLETED is
+              a platform backstop that also re-establishes the service-owned local scheduler. -->
         <receiver
             android:name=".server.LockedBootReceiver"
             android:directBootAware="true"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
 

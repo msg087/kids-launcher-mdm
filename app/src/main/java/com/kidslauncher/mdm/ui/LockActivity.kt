@@ -12,12 +12,16 @@ import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
 import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.databinding.ActivityLockBinding
 import com.kidslauncher.mdm.server.LockReason
 import com.kidslauncher.mdm.server.OfflineOverride
 import com.kidslauncher.mdm.server.reevaluateLockReasonFromCache
 import com.kidslauncher.mdm.preferences.LauncherPreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val LOCK_REASON_REFRESH_INTERVAL_MS = 60_000L
 private const val LOG_TAG = "LockActivity"
@@ -73,11 +77,6 @@ class LockActivity : UIObjectActivity() {
             Toast.makeText(this, R.string.lock_unlock_code_not_configured, Toast.LENGTH_LONG).show()
             return
         }
-        if (OfflineOverride.isLockedOut()) {
-            Toast.makeText(this, R.string.lock_unlock_code_locked_out, Toast.LENGTH_LONG).show()
-            return
-        }
-
         val dialog = AlertDialog.Builder(this, R.style.AlertDialogCustom).apply {
             setTitle(R.string.lock_unlock_code_dialog_title)
             setView(R.layout.dialog_offline_override_pin)
@@ -93,13 +92,42 @@ class LockActivity : UIObjectActivity() {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val input = dialog.findViewById<EditText>(R.id.dialog_offline_override_pin_input)
             val pin = input?.text?.toString().orEmpty()
-            if (OfflineOverride.verifyPin(pin)) {
-                OfflineOverride.activate(this)
-                dialog.dismiss()
-                finish()
-            } else {
-                Toast.makeText(this, R.string.lock_unlock_code_wrong, Toast.LENGTH_SHORT).show()
-                input?.text?.clear()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+            lifecycleScope.launch {
+                when (withContext(Dispatchers.Default) { OfflineOverride.verifyPin(pin) }) {
+                    OfflineOverride.Verification.Accepted -> {
+                        withContext(Dispatchers.IO) { OfflineOverride.activate(this@LockActivity) }
+                        if (!isFinishing && !isDestroyed) {
+                            dialog.dismiss()
+                            finish()
+                        }
+                    }
+                    is OfflineOverride.Verification.Throttled -> {
+                        Toast.makeText(
+                            this@LockActivity,
+                            R.string.lock_unlock_code_locked_out,
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        dialog.dismiss()
+                    }
+                    is OfflineOverride.Verification.Incorrect -> {
+                        Toast.makeText(
+                            this@LockActivity,
+                            R.string.lock_unlock_code_wrong,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        input?.text?.clear()
+                        dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
+                    }
+                    OfflineOverride.Verification.Unavailable -> {
+                        Toast.makeText(
+                            this@LockActivity,
+                            R.string.lock_unlock_code_not_configured,
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        dialog.dismiss()
+                    }
+                }
             }
         }
     }
@@ -152,7 +180,9 @@ class LockActivity : UIObjectActivity() {
     private fun ensureLockTaskEngaged() {
         if (!LauncherPreferences.mdm().kioskEnabled()) return
         val activityManager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
-        if (activityManager.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE) return
+        // Screen pinning is a user-owned state, not evidence that this DPC's managed lock task
+        // policy applied. Do not silently treat PINNED as LOCKED or attempt to stop it.
+        if (activityManager.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_LOCKED) return
         try {
             startLockTask()
         } catch (e: Exception) {

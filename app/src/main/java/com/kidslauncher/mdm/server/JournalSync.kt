@@ -10,7 +10,9 @@ import com.kidslauncher.mdm.server.dto.JournalEntryUpload
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okio.BufferedSink
+import okio.source
 import java.io.File
 
 private const val LOG_TAG = "JournalSync"
@@ -57,13 +59,11 @@ suspend fun performJournalSync(context: Context): Unit = journalSyncMutex.withLo
             return@withLock
         }
 
-        // Best-effort per attachment, same as every other soft-fail report in this codebase - a
-        // failed media upload doesn't block the cursor from advancing (the text row is already
-        // safely on the server either way), it just means that one attachment stays unsynced.
-        // Not retried on a later cycle since the cursor has already moved past it by then.
+        // The text batch is idempotent server-side. Do not advance beyond an attachment that
+        // failed: replaying the text is safe, while advancing would permanently lose its media.
         for (entry in entries) {
             if (entry.entryType == "MEDIA" && entry.mediaPath != null) {
-                uploadMedia(context, api, entry)
+                if (!uploadMedia(context, api, entry)) return@withLock
             }
         }
 
@@ -74,23 +74,42 @@ suspend fun performJournalSync(context: Context): Unit = journalSyncMutex.withLo
     }
 }
 
-private suspend fun uploadMedia(context: Context, api: MdmApi, entry: JournalEntry) {
+private suspend fun uploadMedia(context: Context, api: MdmApi, entry: JournalEntry): Boolean {
     // media_path is the messenger's own internal absolute file path, unreadable from this
     // (sandboxed) app directly - only the filename plus the provider's own /media/<fileName>
     // URI actually resolves, per the provider's contract.
     val fileName = File(entry.mediaPath!!).name
     val uri = Uri.parse("content://$JOURNAL_AUTHORITY/media/$fileName")
     try {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+        val length = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+            ?: return false
+        if (length < 0 || length > MAX_JOURNAL_MEDIA_BYTES) {
+            Log.w(LOG_TAG, "Journal media is missing or too large for entry ${entry.id}")
+            return false
+        }
         val mediaType = (entry.mediaContentType ?: "application/octet-stream").toMediaType()
-        val response = api.uploadJournalMedia(entry.id, bytes.toRequestBody(mediaType))
+        val body = object : RequestBody() {
+            override fun contentType() = mediaType
+            override fun contentLength() = length
+            override fun writeTo(sink: BufferedSink) {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    sink.writeAll(input.source())
+                } ?: throw java.io.IOException("journal provider did not open media")
+            }
+        }
+        val response = api.uploadJournalMedia(entry.id, body)
         if (!response.isSuccessful) {
             Log.w(LOG_TAG, "Journal media upload failed for entry ${entry.id}: HTTP ${response.code()}")
+            return false
         }
+        return true
     } catch (e: Exception) {
         Log.w(LOG_TAG, "Journal media upload failed for entry ${entry.id}", e)
+        return false
     }
 }
+
+private const val MAX_JOURNAL_MEDIA_BYTES = 50L * 1024 * 1024
 
 private data class JournalEntry(
     val id: Long,

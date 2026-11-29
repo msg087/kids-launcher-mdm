@@ -11,4 +11,5 @@ import kotlinx.serialization.Serializable
 data class DnsBlocklistCategory(
     val category: String,
     val domains: List<String>,
+    val allowDomains: List<String> = emptyList(),
 )

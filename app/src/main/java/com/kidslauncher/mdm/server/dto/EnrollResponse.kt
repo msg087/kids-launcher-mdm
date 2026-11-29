@@ -8,4 +8,6 @@ import kotlinx.serialization.Serializable
 data class EnrollResponse(
     val deviceId: Long,
     val deviceToken: String,
+    /** Opaque server authority version. Empty means an old server omitted the field. */
+    val enrollmentGeneration: String = "",
 )

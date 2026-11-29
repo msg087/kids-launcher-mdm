@@ -3,76 +3,213 @@ package com.kidslauncher.mdm.server
 import android.content.Context
 import androidx.preference.PreferenceManager
 import com.kidslauncher.mdm.preferences.LauncherPreferences
-import com.kidslauncher.mdm.server.dto.DnsEventReport
+import com.kidslauncher.mdm.server.dto.ParentEvent
+import com.kidslauncher.mdm.server.dto.RejectedParentEvent
+import java.net.URI
 import java.time.Instant
+import java.util.UUID
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
-private const val DEDUP_WINDOW_MS = 10 * 60 * 1000L
-private const val MAX_QUEUED = 200
+private const val MAX_ACTIVE = 200
+private const val MAX_QUARANTINE = 100
+private const val MAX_DEDUP_DOMAINS = 512
+private const val DNS_DEDUP_MS = 10 * 60 * 1000L
 
 @Serializable
-private data class QueuedEvent(val domain: String, val category: String, val blockedAtEpochMs: Long)
+private data class QueuedEvent(
+    val eventId: String, val eventType: String, val observedAt: String, val policyRevision: Long?,
+    val payload: JsonObject, val priority: String, val origin: String, val generation: String,
+)
+@Serializable private data class QuarantinedEvent(val event: QueuedEvent, val reasonCode: String)
+internal data class QueueIdentity(val origin: String, val generation: String)
+internal data class ParentEventSnapshot(val identity: QueueIdentity, val events: List<ParentEvent>)
+private data class QueueState(
+    val active: List<QueuedEvent>,
+    val quarantine: List<QuarantinedEvent>,
+    val overflowCount: Long,
+)
 
 /**
- * Records blocked-domain events for later reporting to the server (see [MdmSyncWorker]'s
- * drain-and-report step) - deduplicated so a single ad-heavy page loading dozens of identical
- * blocked tracker requests in a few seconds doesn't flood the admin log; the point is "things
- * worth a conversation," not a firehose. Persisted synchronously via `.commit()` (matching
- * [LocateCommands]'s `CachedFix` pattern, for the same reason - a sync cycle often runs right
- * before a self-update can SIGKILL this process, and an async write can lose that race).
+ * C1-D's only client-side event queue. Rows are bound to 04's authenticated
+ * setup authority, not a locally generated substitute. Any authority change,
+ * including re-enrollment on the same origin, quarantines old rows before
+ * they can be uploaded.
  */
 object BlockedEventLog {
-    private val lastLoggedAt = HashMap<String, Long>()
     private val lock = Any()
+    private val lastDns = object : LinkedHashMap<String, Long>(MAX_DEDUP_DOMAINS, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>) =
+            size > MAX_DEDUP_DOMAINS
+    }
 
-    /** Called from [KidVpnService]'s packet-handling coroutines - safe to call concurrently. */
+    /** Best-effort eager reconciliation after enrollment; every queue operation
+     * repeats it, so a failed/no-op call here cannot weaken identity isolation. */
+    internal fun refreshAuthority(context: Context) = synchronized(lock) {
+        reconcileAuthorityLocked(context)
+    }
+
+    /** Observed DNS evidence, not proof of child intent. */
     fun record(context: Context, domain: String, category: String) {
-        val now = System.currentTimeMillis()
         synchronized(lock) {
-            val last = lastLoggedAt[domain]
-            if (last != null && now - last < DEDUP_WINDOW_MS) return
-            lastLoggedAt[domain] = now
-
-            val queue = loadQueue(context).toMutableList()
-            queue.add(QueuedEvent(domain, category, now))
-            while (queue.size > MAX_QUEUED) queue.removeAt(0)
-            saveQueue(context, queue)
+            val now = System.currentTimeMillis()
+            if (lastDns[domain]?.let { now - it < DNS_DEDUP_MS } == true) return
+            if (enqueue(
+                    context, "dns_block_observed", Instant.ofEpochMilli(now).toString(), null,
+                    JsonObject(mapOf(
+                        "domain" to JsonPrimitive(domain.take(253)),
+                        "category" to JsonPrimitive(category.take(128)),
+                    )),
+                    "normal",
+                )
+            ) {
+                lastDns[domain] = now
+            }
         }
     }
 
-    /** Everything queued since the last successful report - does NOT clear it, since [MdmSyncWorker]
-     * must only call [clearReported] after the server call actually succeeds, so a failed report
-     * doesn't silently lose events. */
-    fun drain(context: Context): List<DnsEventReport> {
-        return loadQueue(context).map {
-            DnsEventReport(it.domain, it.category, Instant.ofEpochMilli(it.blockedAtEpochMs).toString())
+    /** The sole persistence path for 05 enforcement/observation candidates. */
+    internal fun recordManagementCandidate(context: Context, candidate: ManagementEventCandidate) {
+        val (eventType, priority) = when (candidate.type) {
+            ManagementEventCandidate.Type.UNAUTHORIZED_PACKAGE_OBSERVED ->
+                "unauthorized_package_observed" to "urgent"
+            ManagementEventCandidate.Type.POLICY_APPLY_FAILED -> "policy_apply_failed" to "urgent"
+            ManagementEventCandidate.Type.MANAGEMENT_STATE_CHANGED ->
+                "management_state_changed" to "normal"
         }
-    }
-
-    fun clearReported(context: Context, count: Int) {
+        val payload = buildMap<String, JsonPrimitive> {
+            candidate.packageName?.take(256)?.let { put("package_name", JsonPrimitive(it)) }
+            candidate.control?.take(128)?.let { put("control", JsonPrimitive(it)) }
+            put("reason", JsonPrimitive(candidate.reason.take(160)))
+        }
         synchronized(lock) {
-            val queue = loadQueue(context).toMutableList()
-            repeat(minOf(count, queue.size)) { queue.removeAt(0) }
-            saveQueue(context, queue)
+            enqueue(context, eventType, Instant.now().toString(), null, JsonObject(payload), priority)
         }
     }
 
-    private fun loadQueue(context: Context): List<QueuedEvent> {
-        val json = LauncherPreferences.mdm().blockedDnsEventQueueJson() ?: return emptyList()
-        return try {
-            ServerJson.decodeFromString<List<QueuedEvent>>(json)
-        } catch (e: Exception) {
-            emptyList()
-        }
+    internal fun snapshot(context: Context, serverUrl: String): ParentEventSnapshot? = synchronized(lock) {
+        val identity = reconcileAuthorityLocked(context) ?: return null
+        if (origin(serverUrl) != identity.origin) return null
+        val state = loadState(context) ?: return null
+        val rows = state.active.filter { it.matches(identity) }
+            .sortedWith(compareByDescending<QueuedEvent> { it.priority == "urgent" }.thenBy { it.observedAt })
+            .take(50)
+        ParentEventSnapshot(identity, rows.map {
+            ParentEvent(it.eventId, it.eventType, it.observedAt, it.policyRevision, it.payload)
+        })
     }
 
-    private fun saveQueue(context: Context, queue: List<QueuedEvent>) {
-        val key = LauncherPreferences.mdm().keys().blockedDnsEventQueueJson()
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putString(key, ServerJson.encodeToString(queue))
-            .commit()
+    /**
+     * A delayed response is harmless: authority is reconciled again before its
+     * IDs are considered, then ACK/rejection IDs are intersected with its batch.
+     */
+    internal fun applyResult(
+        context: Context,
+        identity: QueueIdentity,
+        submitted: Set<String>,
+        accepted: Set<String>,
+        rejected: List<RejectedParentEvent>,
+    ) = synchronized(lock) {
+        if (reconcileAuthorityLocked(context) != identity) return
+        val state = loadState(context) ?: return
+        val acceptedHere = accepted.intersect(submitted)
+        val permanent = rejected.filter { !it.retryable && it.eventId in submitted }.associateBy { it.eventId }
+        val moved = state.active.filter { it.eventId in permanent && it.matches(identity) }.map {
+            QuarantinedEvent(it, permanent.getValue(it.eventId).reasonCode.take(64))
+        }
+        val remaining = state.active.filterNot {
+            it.matches(identity) && (it.eventId in acceptedHere || it.eventId in permanent)
+        }
+        val (quarantine, discarded) = trimQuarantine(state.quarantine + moved)
+        persist(context, remaining, quarantine, state.overflowCount + discarded)
+    }
+
+    private fun enqueue(
+        context: Context, type: String, observed: String, revision: Long?, payload: JsonObject, priority: String,
+    ): Boolean {
+        val identity = reconcileAuthorityLocked(context) ?: return false
+        val state = loadState(context) ?: return false
+        val rows = state.active.toMutableList()
+        rows += QueuedEvent(
+            UUID.randomUUID().toString(), type, observed, revision, payload, priority,
+            identity.origin, identity.generation,
+        )
+        var overflow = state.overflowCount
+        while (rows.size > MAX_ACTIVE) {
+            rows.removeAt(rows.indexOfFirst { it.priority != "urgent" }.takeIf { it >= 0 } ?: 0)
+            overflow++
+        }
+        return persist(context, rows, state.quarantine, overflow)
+    }
+
+    /**
+     * Quarantine stale rows in one SharedPreferences editor commit. Corrupt
+     * state or a failed commit stops the operation without treating data as
+     * absent or changing the in-memory DNS deduplication state.
+     */
+    private fun reconcileAuthorityLocked(context: Context): QueueIdentity? {
+        val authority = currentSetupAuthority(context)?.let { QueueIdentity(it.first, it.second) } ?: return null
+        val state = loadState(context) ?: return null
+        val stale = state.active.filterNot { it.matches(authority) }
+        if (stale.isEmpty()) return authority
+        val current = state.active.filter { it.matches(authority) }
+        val (quarantine, discarded) = trimQuarantine(
+            state.quarantine + stale.map { QuarantinedEvent(it, "authority_changed") },
+        )
+        return if (persist(
+                context, current, quarantine, state.overflowCount + discarded,
+            )
+        ) authority else null
+    }
+
+    private fun QueuedEvent.matches(identity: QueueIdentity) =
+        origin == identity.origin && generation == identity.generation
+
+    /** Null means corrupt storage: fail closed rather than silently erasing it. */
+    private fun loadState(context: Context): QueueState? {
+        val mdm = LauncherPreferences.mdm()
+        val active = decode<QueuedEvent>(mdm.parentEventQueueJson()) ?: return null
+        val quarantine = decode<QuarantinedEvent>(mdm.parentEventQuarantineJson()) ?: return null
+        return QueueState(active, quarantine, mdm.parentEventOverflowCount())
+    }
+
+    /** Overflow includes bounded quarantine eviction as well as active-queue eviction. */
+    private fun trimQuarantine(rows: List<QuarantinedEvent>): Pair<List<QuarantinedEvent>, Long> {
+        val discarded = (rows.size - MAX_QUARANTINE).coerceAtLeast(0).toLong()
+        return rows.takeLast(MAX_QUARANTINE) to discarded
+    }
+
+    private inline fun <reified T> decode(raw: String?): List<T>? = try {
+        if (raw == null) emptyList() else ServerJson.decodeFromString(raw)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun persist(
+        context: Context,
+        active: List<QueuedEvent>,
+        quarantine: List<QuarantinedEvent>,
+        overflowCount: Long,
+    ): Boolean = prefs(context).edit()
+        .putString(activeKey(), ServerJson.encodeToString(active))
+        .putString(quarantineKey(), ServerJson.encodeToString(quarantine))
+        .putLong(overflowKey(), overflowCount)
+        .commit()
+
+    private fun prefs(context: Context) = PreferenceManager.getDefaultSharedPreferences(context)
+    private fun activeKey() = LauncherPreferences.mdm().keys().parentEventQueueJson()
+    private fun quarantineKey() = LauncherPreferences.mdm().keys().parentEventQuarantineJson()
+    private fun overflowKey() = LauncherPreferences.mdm().keys().parentEventOverflowCount()
+    private fun origin(raw: String): String? = try {
+        URI(raw).let {
+            if (it.scheme == "https" && !it.host.isNullOrBlank() && it.userInfo == null) {
+                "https://${it.host.lowercase()}${if (it.port in 1..65535) ":${it.port}" else ""}"
+            } else null
+        }
+    } catch (_: Exception) {
+        null
     }
 }

@@ -1,0 +1,18 @@
+{
+  "release_id": "7d1e4d4e89f96b2c2d8355e5ef46ddf7b78bb0e43f6d1d5b904f8d2e7a4cb010",
+  "package_name": "org.example.app",
+  "version_code": 140,
+  "version_name": "1.4.0",
+  "signer_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "min_sdk": 34,
+  "native_abis": ["arm64-v8a"],
+  "files": [
+    {
+      "role": "base",
+      "name": "base.apk",
+      "size": 123456,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "url": "/api/devices/apps/42/releases/7d1e4d4e89f96b2c2d8355e5ef46ddf7b78bb0e43f6d1d5b904f8d2e7a4cb010/files/0"
+    }
+  ]
+}

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.kidslauncher.mdm.launcherPreferencesReady
 import com.kidslauncher.mdm.preferences.LauncherPreferences
+import java.net.URI
 
 /**
  * The two values Find My Device needs before the first unlock after a reboot - the server URL and
@@ -23,8 +24,13 @@ object BootState {
     private const val PREFS_NAME = "boot_state"
     private const val KEY_SERVER_URL = "server_url"
     private const val KEY_DEVICE_TOKEN = "device_token"
+    private const val KEY_ENROLLMENT_GENERATION = "enrollment_generation"
 
-    data class Credentials(val serverUrl: String, val deviceToken: String)
+    data class Credentials(
+        val serverUrl: String,
+        val deviceToken: String,
+        val enrollmentGeneration: String? = null,
+    )
 
     /** Device-protected [SharedPreferences] - safe to use before the first unlock. */
     fun prefs(context: Context): SharedPreferences =
@@ -37,14 +43,16 @@ object BootState {
         val serverUrl = mdm.serverUrl()
         val deviceToken = mdm.deviceToken()
         val prefs = prefs(context)
-        if (prefs.getString(KEY_SERVER_URL, null) == serverUrl &&
+        val sameIdentity = prefs.getString(KEY_SERVER_URL, null) == serverUrl &&
             prefs.getString(KEY_DEVICE_TOKEN, null) == deviceToken
-        ) {
+        if (sameIdentity) {
             return
         }
         prefs.edit()
             .putString(KEY_SERVER_URL, serverUrl)
             .putString(KEY_DEVICE_TOKEN, deviceToken)
+            // A token/origin change is a new authority until enrollment supplies its generation.
+            .remove(KEY_ENROLLMENT_GENERATION)
             .apply()
     }
 
@@ -65,6 +73,18 @@ object BootState {
             deviceToken = prefs.getString(KEY_DEVICE_TOKEN, null)
         }
         if (serverUrl.isNullOrBlank() || deviceToken.isNullOrBlank()) return null
-        return Credentials(serverUrl, deviceToken)
+        return Credentials(serverUrl, deviceToken, prefs(context).getString(KEY_ENROLLMENT_GENERATION, null))
+    }
+
+    /** Called only after a successful enrollment response. Old-generation ledger rows stay inert. */
+    fun recordEnrollmentGeneration(context: Context, generation: String?) {
+        prefs(context).edit().putString(KEY_ENROLLMENT_GENERATION, generation).commit()
+    }
+
+    /** Tailnet identity is only a boot prerequisite for a tailnet hostname, never for plain HTTPS. */
+    fun usesPrivateTransport(credentials: Credentials): Boolean = try {
+        URI(credentials.serverUrl).host?.lowercase()?.endsWith(".ts.net") == true
+    } catch (_: Exception) {
+        false
     }
 }

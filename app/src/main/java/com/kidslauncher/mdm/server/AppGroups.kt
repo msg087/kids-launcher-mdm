@@ -72,10 +72,29 @@ object AppGroupRules {
     }
 
     /**
+     * Pure scheduling hint. A usage-limit crossing still needs the service's normal one-minute
+     * usage tick because usage time can advance between known clock transitions.
+     */
+    fun nextTransitionAt(group: AppGroupPolicy, now: Calendar, usedMinutes: Int?): Long? {
+        val current = blockReason(group, now, usedMinutes)
+        val cursor = now.clone() as Calendar
+        cursor.set(Calendar.SECOND, 0)
+        cursor.set(Calendar.MILLISECOND, 0)
+        cursor.add(Calendar.MINUTE, 1)
+        repeat(8 * 24 * 60) {
+            if (blockReason(group, cursor, usedMinutes) != current) return cursor.timeInMillis
+            cursor.add(Calendar.MINUTE, 1)
+        }
+        return group.overrideUntilMs?.takeIf { it > now.timeInMillis }
+    }
+
+    /**
      * Foreground time per package between [fromMs] and [toMs], from time-ordered [events] (which
      * may start before [fromMs], so an app already open at midnight is counted from midnight).
-     * Only one app is in the foreground at a time: a resume of another app ends the current one,
-     * as does the screen going off. Also returns the package still in the foreground at [toMs].
+     * This is necessarily best-effort: UsageEvents does not provide exact multiwindow/PiP
+     * foreground duration semantics. A resume of another app is treated as a switch (the normal
+     * platform event sequence); unknown/missing pauses can undercount a concurrent surface rather
+     * than inventing precision. Also returns the package still in the foreground at [toMs].
      */
     fun foregroundTime(events: List<ForegroundEvent>, fromMs: Long, toMs: Long): Pair<Map<String, Long>, String?> {
         val totals = HashMap<String, Long>()
@@ -219,16 +238,20 @@ object AppGroups {
      * allowed-hours edge takes effect on time instead of at the next sync. Cheap when nothing
      * changed: one usage-events read (only when groups exist) and a set comparison.
      */
-    fun tick(context: Context) {
+    fun tick(context: Context): Long? {
         try {
             val mdm = LauncherPreferences.mdm()
             val effectivePolicy =
                 if (OfflineOverride.isActive() || mdm.restrictionsPaused()) null else cachedPolicy()
-            val evaluation = evaluate(context, effectivePolicy)
-            if (evaluation.blockedPackages == lastApplied) return
-            enforce(context, effectivePolicy, evaluation)
+            val now = Calendar.getInstance()
+            val evaluation = evaluate(context, effectivePolicy, now)
+            if (evaluation.blockedPackages != lastApplied) enforce(context, effectivePolicy, evaluation)
+            return evaluation.states.mapNotNull { state ->
+                AppGroupRules.nextTransitionAt(state.group, now, state.usedMinutes)
+            }.minOrNull()
         } catch (e: Exception) {
             Log.w(LOG_TAG, "App group tick failed", e)
+            return null
         }
     }
 
@@ -256,8 +279,8 @@ object AppGroups {
         }
     }
 
-    /** Foreground millis per package since local midnight, plus the app on screen right now -
-     * or null without usage access. */
+     /** Foreground millis per package since local midnight, plus the app on screen right now -
+      * or null when Usage Access is unavailable. `null` is capability-unavailable, never zero. */
     private fun foregroundToday(context: Context, now: Calendar): Pair<Map<String, Long>, String?>? {
         if (!hasUsageAccess(context)) return null
         val nowMs = now.timeInMillis

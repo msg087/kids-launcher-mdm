@@ -49,6 +49,9 @@ import eu.jonahbauer.android.preference.annotations.Preferences;
                         @Preference(name = "tailscale_auth_key", type = String.class),
                         @Preference(name = "enrolled", type = boolean.class, defaultValue = "false"),
                         @Preference(name = "kid_mode_policy", type = String.class),
+                        // SHA-256 binding of the accepted policy cache to the current server URL
+                        // and enrollment token. Never store a duplicate bearer token for this.
+                        @Preference(name = "policy_authority_identity", type = String.class),
                         // Current lock decision, persisted so LockActivity/HomeActivity can react
                         // via the usual SharedPreferences-listener pattern instead of a broadcast.
                         @Preference(name = "lock_reason", type = LockReason.class, defaultValue = "NONE"),
@@ -108,6 +111,13 @@ import eu.jonahbauer.android.preference.annotations.Preferences;
                         // tracked_app_update_state/cached_location_json above since it's a list,
                         // not a single blob, and gets drained (not just replaced) each sync.
                         @Preference(name = "blocked_dns_event_queue_json", type = String.class),
+                        // Number of oldest DNS observations discarded after the durable queue hit
+                        // its bounded capacity. Kept separately so overload is visible rather than
+                        // silently reported as a complete history.
+                        @Preference(name = "blocked_dns_event_overflow_count", type = long.class, defaultValue = "0"),
+                        @Preference(name = "parent_event_queue_json", type = String.class),
+                        @Preference(name = "parent_event_quarantine_json", type = String.class),
+                        @Preference(name = "parent_event_overflow_count", type = long.class, defaultValue = "0"),
                         // Cached from the last successful policy sync (PolicyResponse.vpnFilterEnabled)
                         // so Application.onCreate's cold-start KidVpnService.start call - which runs
                         // before any policy has ever been fetched - knows whether to start the service

@@ -166,4 +166,13 @@ class KidModeEnforcerTest {
             KidModeEnforcer.evaluate(policy, calendarAt(Calendar.MONDAY, 23, 0))
         )
     }
+
+    @Test fun `next transition finds overnight bedtime end in local time`() {
+        val now = calendarAt(Calendar.MONDAY, 23, 59)
+        val transition = KidModeEnforcer.nextTransitionAt(bedtimePolicy, now)!!
+        val atTransition = (now.clone() as Calendar).apply { timeInMillis = transition }
+        assertEquals(7, atTransition.get(Calendar.HOUR_OF_DAY))
+        assertEquals(0, atTransition.get(Calendar.MINUTE))
+        assertEquals(LockReason.NONE, KidModeEnforcer.evaluate(bedtimePolicy, atTransition))
+    }
 }

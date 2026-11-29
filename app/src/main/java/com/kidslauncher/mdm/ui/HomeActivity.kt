@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.GestureDetector
 import android.view.MotionEvent
+import android.view.View
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.core.content.ContextCompat
@@ -28,6 +29,11 @@ import com.kidslauncher.mdm.openAppsList
 import com.kidslauncher.mdm.openDiscoverApps
 import com.kidslauncher.mdm.server.applyNativeProvisioningExtrasOnce
 import com.kidslauncher.mdm.server.enrollmentListenerDeferred
+import com.kidslauncher.mdm.server.reconcileProvisioning
+import com.kidslauncher.mdm.server.SetupAction
+import com.kidslauncher.mdm.server.SetupPhase
+import com.kidslauncher.mdm.server.SetupReadiness
+import com.kidslauncher.mdm.server.setupReadiness
 import com.kidslauncher.mdm.server.startListenerAfterEnrollment
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.requestNotificationPermission
@@ -59,6 +65,8 @@ class HomeActivity : UIObjectActivity() {
 
     private var bootLocked = false
     private var unlockReceiver: BroadcastReceiver? = null
+    @Volatile private var childUsePermitted = false
+    private var readinessGeneration = 0L
 
     private lateinit var binding: ActivityHomeBinding
     private lateinit var minimalistAdapter: MinimalistHomeAdapter
@@ -111,11 +119,19 @@ class HomeActivity : UIObjectActivity() {
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        minimalistAdapter = MinimalistHomeAdapter(this)
+        minimalistAdapter = MinimalistHomeAdapter(this) { childUsePermitted }
         binding.homeMinimalistList.layoutManager = LinearLayoutManager(this)
         binding.homeMinimalistList.adapter = minimalistAdapter
-        binding.homeFindApps.setOnClickListener { openDiscoverApps(this@HomeActivity) }
-        binding.homeFindApps.isVisible = LauncherPreferences.mdm().enrolled()
+        binding.homeFindApps.setOnClickListener {
+            if (childUsePermitted) openDiscoverApps(this@HomeActivity)
+        }
+        // Never briefly expose child routes based only on a token/enrollment preference. The
+        // readiness projection is the authoritative evidence that policy and mandatory controls
+        // were actually observed and applied.
+        binding.homeMinimalistContainer.visibility = View.INVISIBLE
+        binding.homeSetupPanel.visibility = View.VISIBLE
+        binding.homeFindApps.isVisible = false
+        binding.homeSetupAction.setOnClickListener { retryReadinessIfAllowed() }
 
         gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onFling(
@@ -131,6 +147,7 @@ class HomeActivity : UIObjectActivity() {
                     -diffY > SWIPE_UP_MIN_DISTANCE &&
                     abs(velocityY) > SWIPE_UP_MIN_VELOCITY
                 ) {
+                    if (!childUsePermitted) return true
                     openAppsList(this@HomeActivity, excludePinned = true)
                     return true
                 }
@@ -141,6 +158,7 @@ class HomeActivity : UIObjectActivity() {
                     -diffX > SWIPE_LEFT_MIN_DISTANCE &&
                     abs(velocityX) > SWIPE_LEFT_MIN_VELOCITY
                 ) {
+                    if (!childUsePermitted) return true
                     startActivity(Intent(this@HomeActivity, QuickControlsActivity::class.java))
                     return true
                 }
@@ -231,9 +249,14 @@ class HomeActivity : UIObjectActivity() {
         if (LauncherPreferences.mdm().enrolled()) {
             if (enrollmentListenerDeferred) startListenerAfterEnrollment(this)
             CoroutineScope(Dispatchers.IO).launch { TsnetClient.connectFromPreferences(this@HomeActivity) }
+            val setup = setupReadiness(this)
+            if (!setup.childUsePermitted && setup.failedControl != "missing_bootstrap") {
+                reconcileProvisioning(this)
+            }
         } else {
             applyNativeProvisioningExtrasOnce(this, null)
         }
+        refreshSetupReadiness()
         // Fresh check against the clock every time the home screen comes to the foreground, not
         // just on the 60-second timer - covers e.g. the device having been asleep since the last
         // tick.
@@ -245,10 +268,77 @@ class HomeActivity : UIObjectActivity() {
         // Checked here (not just via the preference listener) so pressing Home while the lock
         // screen is showing can't be used to bounce back into the drawer/home list underneath it.
         if (redirectToLockScreenIfLocked()) return
-        // This remains independently reachable when no minimalist apps can be loaded, but isn't
-        // meaningful until this phone has a server-backed family catalog.
-        binding.homeFindApps.isVisible = LauncherPreferences.mdm().enrolled()
-        minimalistAdapter.updateAppsList()
+        if (childUsePermitted) {
+            minimalistAdapter.updateAppsList()
+        }
+    }
+
+    /**
+     * setupReadiness is deliberately read off the UI thread: its projection reads the durable
+     * setup journal and verifies Device Owner. Until it returns READY, all child routes stay
+     * closed. A missing bootstrap is a recovery/setup state, not a reason to retry a network
+     * operation or reveal ordinary Home.
+     */
+    private fun refreshSetupReadiness() {
+        val generation = ++readinessGeneration
+        CoroutineScope(Dispatchers.IO).launch {
+            val readiness = setupReadiness(this@HomeActivity)
+            runOnUiThread {
+                if (isFinishing || isDestroyed || bootLocked || generation != readinessGeneration) {
+                    return@runOnUiThread
+                }
+                renderSetupReadiness(readiness)
+            }
+        }
+    }
+
+    private fun renderSetupReadiness(readiness: SetupReadiness) {
+        childUsePermitted = readiness.childUsePermitted
+        binding.homeMinimalistContainer.visibility =
+            if (readiness.childUsePermitted) View.VISIBLE else View.INVISIBLE
+        binding.homeSetupPanel.visibility =
+            if (readiness.childUsePermitted) View.GONE else View.VISIBLE
+        binding.homeFindApps.isVisible = readiness.childUsePermitted
+
+        if (readiness.childUsePermitted) {
+            minimalistAdapter.updateAppsList()
+            return
+        }
+
+        binding.homeSetupMessage.setText(
+            when (readiness.phase) {
+                SetupPhase.WAITING_FOR_OWNER -> R.string.home_setup_waiting_for_owner
+                SetupPhase.ENROLLING -> R.string.home_setup_enrolling
+                SetupPhase.FETCHING_INITIAL_POLICY -> R.string.home_setup_fetching_policy
+                SetupPhase.APPLYING_MANDATORY_CONTROLS -> R.string.home_setup_applying_controls
+                SetupPhase.RECOVERY -> R.string.home_setup_recovery
+                SetupPhase.READY -> R.string.home_setup_recovery
+            },
+        )
+        binding.homeSetupDetail.text = readiness.failedControl?.let {
+            getString(R.string.home_setup_control_failed, it)
+        } ?: getString(
+            when (readiness.nextAction) {
+                SetupAction.WAIT_FOR_DEVICE_OWNER -> R.string.home_setup_wait_for_owner_detail
+                SetupAction.RETRY_NETWORK -> R.string.home_setup_retry_detail
+                SetupAction.SCAN_NEW_QR -> R.string.home_setup_scan_new_qr_detail
+                SetupAction.CONTACT_PARENT -> R.string.home_setup_contact_parent_detail
+                SetupAction.NONE -> R.string.home_setup_recovery
+            },
+        )
+        val canRetry = readiness.nextAction == SetupAction.RETRY_NETWORK && readiness.retryable
+        binding.homeSetupAction.isEnabled = canRetry
+        binding.homeSetupAction.visibility = if (canRetry) View.VISIBLE else View.GONE
+        binding.homeSetupAction.tag = readiness
+    }
+
+    private fun retryReadinessIfAllowed() {
+        val readiness = binding.homeSetupAction.tag as? SetupReadiness ?: return
+        if (readiness.nextAction != SetupAction.RETRY_NETWORK || !readiness.retryable) return
+        binding.homeSetupAction.isEnabled = false
+        reconcileProvisioning(this).invokeOnCompletion {
+            runOnUiThread { refreshSetupReadiness() }
+        }
     }
 
     /** @return true if currently locked (and [LockActivity] was launched). */
@@ -269,18 +359,31 @@ class HomeActivity : UIObjectActivity() {
      */
     private fun reconcileKioskMode() {
         val activityManager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
-        val currentlyLocked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            activityManager.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+        val lockTaskState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            activityManager.lockTaskModeState
         } else {
             @Suppress("DEPRECATION")
-            activityManager.isInLockTaskMode
+            if (activityManager.isInLockTaskMode) {
+                ActivityManager.LOCK_TASK_MODE_LOCKED
+            } else {
+                ActivityManager.LOCK_TASK_MODE_NONE
+            }
         }
+        val currentlyManagedLocked = lockTaskState == ActivityManager.LOCK_TASK_MODE_LOCKED
         val shouldBeLocked = LauncherPreferences.mdm().kioskEnabled()
 
-        if (shouldBeLocked && !currentlyLocked) {
-            startLockTask()
-        } else if (!shouldBeLocked && currentlyLocked) {
-            stopLockTask()
+        if (shouldBeLocked && !currentlyManagedLocked) {
+            try {
+                startLockTask()
+            } catch (e: Exception) {
+                android.util.Log.w("HomeActivity", "Managed lock-task transition was refused", e)
+            }
+        } else if (!shouldBeLocked && currentlyManagedLocked) {
+            try {
+                stopLockTask()
+            } catch (e: Exception) {
+                android.util.Log.w("HomeActivity", "Managed lock-task exit was refused", e)
+            }
         }
     }
 

@@ -1,0 +1,47 @@
+{
+  "policy_snapshot": {
+    "policy_epoch": "5e91d93df8b64aee9c26c0de26df8a10",
+    "policy_revision": 42,
+    "pending_command": {
+      "id": 17,
+      "command": "ring",
+      "command_uuid": "cdb7c31f26cd4a25b02eb6e5aa8ba843",
+      "expires_at": "2026-11-29 12:30:00"
+    }
+  },
+  "command_result_accepted": {
+    "command_id": 17,
+    "command_uuid": "cdb7c31f26cd4a25b02eb6e5aa8ba843",
+    "phase": "accepted",
+    "success": true,
+    "message": null
+  },
+  "command_result_executed": {
+    "command_id": 17,
+    "command_uuid": "cdb7c31f26cd4a25b02eb6e5aa8ba843",
+    "phase": "executed",
+    "success": true,
+    "message": "ringing"
+  },
+  "status_capabilities": {
+    "launcher_policy_v2": true,
+    "durable_commands_v1": false,
+    "sdk_int": 36,
+    "abi_list": ["arm64-v8a"],
+    "last_applied_policy_revision": 42,
+    "control_failures": []
+  },
+  "enrollment_response": {
+    "device_id": 7,
+    "device_token": "redacted",
+    "enrollment_generation": "9c584b89b21a4c75a1a67d19e60fb4cd"
+  },
+  "crash_after_effect_outcome": {
+    "command_id": 17,
+    "command_uuid": "cdb7c31f26cd4a25b02eb6e5aa8ba843",
+    "phase": "executed",
+    "success": false,
+    "message": "interrupted during execution"
+  },
+  "capability_gate": "durable_commands_v1 remains false until the server and launcher establish an authenticated time basis for command expiry."
+}

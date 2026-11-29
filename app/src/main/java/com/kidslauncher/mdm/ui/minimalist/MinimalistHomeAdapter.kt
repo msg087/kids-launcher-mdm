@@ -21,7 +21,10 @@ import com.kidslauncher.mdm.ui.list.apps.showAppContextMenu
  * app directly.
  */
 @SuppressLint("NotifyDataSetChanged")
-class MinimalistHomeAdapter(private val activity: Activity) :
+class MinimalistHomeAdapter(
+    private val activity: Activity,
+    private val childUsePermitted: () -> Boolean = { true },
+) :
     RecyclerView.Adapter<MinimalistHomeAdapter.ViewHolder>() {
 
     private val apps = (activity.applicationContext as Application).apps
@@ -47,12 +50,14 @@ class MinimalistHomeAdapter(private val activity: Activity) :
         var textView: TextView = itemView.findViewById(R.id.list_apps_row_name)
 
         override fun onClick(v: View) {
+            if (!childUsePermitted()) return
             val rect = Rect()
             v.getGlobalVisibleRect(rect)
             appsListDisplayed.getOrNull(bindingAdapterPosition)?.getAction()?.invoke(activity, rect)
         }
 
         private fun onLongClick(v: View): Boolean {
+            if (!childUsePermitted()) return true
             val appInfo = appsListDisplayed.getOrNull(bindingAdapterPosition) ?: return false
             showAppContextMenu(activity, v, appInfo)
             return true

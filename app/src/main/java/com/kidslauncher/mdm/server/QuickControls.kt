@@ -179,10 +179,8 @@ object QuickControls {
      * be on - confirmed live via `WifiService`'s own `SecurityException("Location mode is disabled
      * for the device")`, thrown regardless of any app permission held (including
      * NEARBY_WIFI_DEVICES with neverForLocation, which only covers the runtime-permission side of
-     * this, not this separate unconditional platform check). [WifiNetworksActivity] uses these to
-     * silently flip Location on for the duration of that screen only (via the dedicated
-     * Device-Owner API, no Settings/dialog involved) and restore whatever it was on exit - not a
-     * permanent change to the phone's Location setting.
+     * this, not this separate unconditional platform check). Child-facing Wi-Fi controls only
+     * observe this state and report it; they must not change a parent's location policy.
      */
     fun isLocationEnabled(context: Context): Boolean {
         val lm = context.applicationContext
@@ -196,6 +194,15 @@ object QuickControls {
         } catch (e: Exception) {
             Log.w(LOG_TAG, "Failed to set location enabled=$enabled", e)
         }
+    }
+
+    sealed interface WifiScanResult {
+        data class Success(val networks: List<WifiNetworkInfo>) : WifiScanResult
+        data object WifiDisabled : WifiScanResult
+        data object LocationDisabled : WifiScanResult
+        data object PermissionDenied : WifiScanResult
+        data object Throttled : WifiScanResult
+        data object Unavailable : WifiScanResult
     }
 
     /**
@@ -214,34 +221,63 @@ object QuickControls {
 
     /**
      * Kicks off a scan and delivers results once, via [WifiManager.SCAN_RESULTS_AVAILABLE_ACTION]
-     * - not a live/repeating callback. Self-grants `NEARBY_WIFI_DEVICES` first: on Android 13+
-     * that's what [WifiManager.startScan]/[WifiManager.scanResults] need instead of the old
-     * location-permission requirement, and Device Owner can flip it on with no dialog same as
-     * every other permission in this file.
+     * - not a live/repeating callback. Android 13+ still requires ACCESS_FINE_LOCATION for scan
+     * APIs in addition to NEARBY_WIFI_DEVICES. Both are checked after the Device Owner grant
+     * attempt; no scan is claimed when either remains denied. A false `startScan` result is
+     * Android's signal that scanning is throttled or unavailable, so callers receive that state
+     * rather than presenting stale results as a fresh scan.
      */
     fun scanWifiNetworks(
         context: Context,
         dpm: DevicePolicyManager,
         admin: ComponentName,
-        onResult: (List<WifiNetworkInfo>) -> Unit,
+        onResult: (WifiScanResult) -> Unit,
     ) {
         selfGrantPermission(context, dpm, admin, android.Manifest.permission.NEARBY_WIFI_DEVICES)
+        selfGrantPermission(context, dpm, admin, android.Manifest.permission.ACCESS_FINE_LOCATION)
         val appContext = context.applicationContext
         val wm = wifiManager(appContext)
-        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+        val nearbyGranted = androidx.core.content.ContextCompat.checkSelfPermission(
             appContext,
             android.Manifest.permission.NEARBY_WIFI_DEVICES,
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        Log.i(LOG_TAG, "scanWifiNetworks: NEARBY_WIFI_DEVICES granted=$granted")
+        val fineLocationGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+            appContext,
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        when (wifiScanPreflight(
+            wifiEnabled = isWifiEnabled(appContext),
+            locationEnabled = isLocationEnabled(appContext),
+            nearbyGranted = nearbyGranted,
+            fineLocationGranted = fineLocationGranted,
+        )) {
+            WifiScanPreflight.WIFI_DISABLED -> {
+                onResult(WifiScanResult.WifiDisabled)
+                return
+            }
+            WifiScanPreflight.LOCATION_DISABLED -> {
+                onResult(WifiScanResult.LocationDisabled)
+                return
+            }
+            WifiScanPreflight.PERMISSION_DENIED -> {
+                Log.w(
+                    LOG_TAG,
+                    "scanWifiNetworks unavailable: nearby=$nearbyGranted fineLocation=$fineLocationGranted",
+                )
+                onResult(WifiScanResult.PermissionDenied)
+                return
+            }
+            WifiScanPreflight.READY -> Unit
+        }
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 try {
                     appContext.unregisterReceiver(this)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     // Already unregistered - harmless.
                 }
-                onResult(collectWifiNetworks(wm))
+                onResult(WifiScanResult.Success(collectWifiNetworks(wm)))
             }
         }
         try {
@@ -252,6 +288,8 @@ object QuickControls {
             )
         } catch (e: Exception) {
             Log.w(LOG_TAG, "Failed to register WiFi scan receiver", e)
+            onResult(WifiScanResult.Unavailable)
+            return
         }
 
         val started = try {
@@ -265,11 +303,27 @@ object QuickControls {
         if (!started) {
             try {
                 appContext.unregisterReceiver(receiver)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 // Already unregistered - harmless.
             }
-            onResult(collectWifiNetworks(wm))
+            onResult(WifiScanResult.Throttled)
         }
+    }
+
+    /**
+     * Maps observable prerequisites to a child-safe scan state. It is deliberately pure so the
+     * location-policy regression remains covered without an Android device.
+     */
+    internal fun wifiScanPreflight(
+        wifiEnabled: Boolean,
+        locationEnabled: Boolean,
+        nearbyGranted: Boolean,
+        fineLocationGranted: Boolean,
+    ): WifiScanPreflight = when {
+        !wifiEnabled -> WifiScanPreflight.WIFI_DISABLED
+        !locationEnabled -> WifiScanPreflight.LOCATION_DISABLED
+        !nearbyGranted || !fineLocationGranted -> WifiScanPreflight.PERMISSION_DENIED
+        else -> WifiScanPreflight.READY
     }
 
     /**

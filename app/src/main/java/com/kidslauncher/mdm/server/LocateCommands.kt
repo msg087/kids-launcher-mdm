@@ -27,6 +27,7 @@ import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.RING_NOTIFICATION_ID
 import com.kidslauncher.mdm.launcherPreferencesReady
 import com.kidslauncher.mdm.preferences.LauncherPreferences
+import org.json.JSONObject
 import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -273,6 +274,8 @@ object LocateCommands {
     private val restoredStreams = mutableMapOf<Int, Int>()
     private val ringHandler = Handler(Looper.getMainLooper())
     private var ringTimeoutRunnable: Runnable? = null
+    private const val RING_STATE_PREFS = "ring_recovery"
+    private const val RING_STATE_KEY = "state"
 
     /**
      * Forces every stream that could plausibly gate audible output to max volume and loops the
@@ -290,6 +293,9 @@ object LocateCommands {
      */
     fun ring(context: Context) {
         try {
+            // A prior process may have died after raising volumes; restore it before a new ring
+            // snapshots the current state, otherwise duplicates would make the max volume permanent.
+            restoreInterruptedRing(context)
             stopRingPlayback()
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
@@ -321,6 +327,7 @@ object LocateCommands {
                     Log.w(LOG_TAG, "Failed to raise stream $stream", e)
                 }
             }
+            persistRingState(context, originalRingerMode, restoredStreams)
 
             val player = try {
                 val alarmUri = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_ALARM)
@@ -374,7 +381,9 @@ object LocateCommands {
         stopRingPlayback()
 
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        restoredStreams.forEach { (stream, volume) ->
+        val persisted = loadRingState(context)
+        val streams = if (restoredStreams.isEmpty()) persisted?.streams.orEmpty() else restoredStreams
+        streams.forEach { (stream, volume) ->
             try {
                 audioManager.setStreamVolume(stream, volume, 0)
             } catch (e: Exception) {
@@ -383,13 +392,53 @@ object LocateCommands {
         }
         restoredStreams.clear()
         try {
-            originalRingerMode?.let { audioManager.ringerMode = it }
+            (originalRingerMode ?: persisted?.ringerMode)?.let { audioManager.ringerMode = it }
         } catch (e: Exception) {
             // Best-effort restore - harmless if it fails.
         }
         originalRingerMode = null
+        clearRingState(context)
 
         cancelStopRingNotification(context)
+    }
+
+    /** Called by the service on every process start; playback cannot survive a crash, volume can. */
+    fun restoreInterruptedRing(context: Context) {
+        if (loadRingState(context) != null) stopRingAndRestore(context)
+    }
+
+    private data class PersistedRingState(val ringerMode: Int?, val streams: Map<Int, Int>)
+
+    private fun ringPrefs(context: Context) = context.createDeviceProtectedStorageContext()
+        .getSharedPreferences(RING_STATE_PREFS, Context.MODE_PRIVATE)
+
+    private fun persistRingState(context: Context, ringerMode: Int?, streams: Map<Int, Int>) {
+        val streamJson = JSONObject()
+        streams.forEach { (stream, volume) -> streamJson.put(stream.toString(), volume) }
+        ringPrefs(context).edit()
+            .putString(RING_STATE_KEY, JSONObject().put("ringer_mode", ringerMode).put("streams", streamJson).toString())
+            .commit()
+    }
+
+    private fun loadRingState(context: Context): PersistedRingState? = try {
+        val value = ringPrefs(context).getString(RING_STATE_KEY, null) ?: return null
+        val json = JSONObject(value)
+        val streamsJson = json.optJSONObject("streams") ?: return null
+        val streams = buildMap {
+            streamsJson.keys().forEach { key ->
+                key.toIntOrNull()?.let { stream -> put(stream, streamsJson.optInt(key)) }
+            }
+        }
+        PersistedRingState(
+            ringerMode = if (json.isNull("ringer_mode")) null else json.getInt("ringer_mode"),
+            streams = streams,
+        )
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun clearRingState(context: Context) {
+        ringPrefs(context).edit().remove(RING_STATE_KEY).commit()
     }
 
     private fun stopRingPlayback() {

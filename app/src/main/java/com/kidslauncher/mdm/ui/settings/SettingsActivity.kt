@@ -9,11 +9,16 @@ import android.view.View
 import android.widget.EditText
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
 import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.databinding.SettingsBinding
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.server.OfflineOverride
+import com.kidslauncher.mdm.server.ParentAuthorization
 import com.kidslauncher.mdm.ui.UIObjectActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * The [SettingsActivity] holds all of the app's settings on a single page.
@@ -49,7 +54,7 @@ class SettingsActivity : UIObjectActivity() {
         // Invisible (not gone - still needs to be measured/laid out for setOnClicks() to work
         // once onStart() runs) until the PIN gate below passes, so a kid can't glimpse the
         // settings list behind the dialog before entering the code.
-        if (OfflineOverride.isConfigured()) {
+        if (LauncherPreferences.mdm().enrolled() || OfflineOverride.isConfigured()) {
             binding.root.visibility = View.INVISIBLE
         }
     }
@@ -59,16 +64,35 @@ class SettingsActivity : UIObjectActivity() {
         LauncherPreferences.getSharedPreferences()
             .registerOnSharedPreferenceChangeListener(sharedPreferencesListener)
 
-        if (!pinGateShown && OfflineOverride.isConfigured()) {
+        if (!pinGateShown && requiresParentAuthorization()) {
             pinGateShown = true
             showPinGate()
+        } else if (!requiresParentAuthorization()) {
+            // An unenrolled device can show the limited provisioning flow. Once management begins,
+            // a missing cached recovery PIN is a recovery-required state, never open admin access.
+            binding.root.visibility = View.VISIBLE
         }
     }
 
+    private fun requiresParentAuthorization(): Boolean =
+        LauncherPreferences.mdm().enrolled() || OfflineOverride.isConfigured()
+
+    /**
+     * Called at preference/action boundaries as well as when entering the activity, so an expired
+     * session cannot continue to make administrative changes on an already-visible screen.
+     */
+    fun hasParentAuthorization(): Boolean =
+        !requiresParentAuthorization() || ParentAuthorization.hasValidSession()
+
     private fun showPinGate() {
-        if (OfflineOverride.isLockedOut()) {
-            Toast.makeText(this, R.string.lock_unlock_code_locked_out, Toast.LENGTH_LONG).show()
+        if (!OfflineOverride.isConfigured()) {
+            Toast.makeText(this, R.string.settings_gate_recovery_required, Toast.LENGTH_LONG).show()
             finish()
+            return
+        }
+
+        if (ParentAuthorization.hasValidSession()) {
+            binding.root.visibility = View.VISIBLE
             return
         }
 
@@ -85,16 +109,44 @@ class SettingsActivity : UIObjectActivity() {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val input = dialog.findViewById<EditText>(R.id.dialog_offline_override_pin_input)
             val pin = input?.text?.toString().orEmpty()
-            if (OfflineOverride.verifyPin(pin)) {
-                binding.root.visibility = View.VISIBLE
-                dialog.dismiss()
-            } else if (OfflineOverride.isLockedOut()) {
-                Toast.makeText(this, R.string.lock_unlock_code_locked_out, Toast.LENGTH_LONG).show()
-                dialog.dismiss()
-                finish()
-            } else {
-                Toast.makeText(this, R.string.lock_unlock_code_wrong, Toast.LENGTH_SHORT).show()
-                input?.text?.clear()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.Default) { OfflineOverride.verifyPin(pin) }
+                if (isFinishing || isDestroyed) return@launch
+                when (result) {
+                    OfflineOverride.Verification.Accepted -> {
+                        ParentAuthorization.grant()
+                        binding.root.visibility = View.VISIBLE
+                        dialog.dismiss()
+                    }
+                    is OfflineOverride.Verification.Throttled -> {
+                        Toast.makeText(
+                            this@SettingsActivity,
+                            R.string.lock_unlock_code_locked_out,
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        dialog.dismiss()
+                        finish()
+                    }
+                    is OfflineOverride.Verification.Incorrect -> {
+                        Toast.makeText(
+                            this@SettingsActivity,
+                            R.string.lock_unlock_code_wrong,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        input?.text?.clear()
+                        dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
+                    }
+                    OfflineOverride.Verification.Unavailable -> {
+                        Toast.makeText(
+                            this@SettingsActivity,
+                            R.string.settings_gate_recovery_required,
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        dialog.dismiss()
+                        finish()
+                    }
+                }
             }
         }
     }
@@ -105,11 +157,20 @@ class SettingsActivity : UIObjectActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        super.onStop()
+    }
+
     override fun setOnClicks() {
         // As older APIs somehow do not recognize the xml defined onClick
         binding.settingsClose.setOnClickListener { finish() }
         // open device settings (see https://stackoverflow.com/a/62092663/12787264)
         binding.settingsSystem.setOnClickListener {
+            if (!hasParentAuthorization()) {
+                Toast.makeText(this, R.string.settings_gate_session_expired, Toast.LENGTH_LONG).show()
+                finish()
+                return@setOnClickListener
+            }
             try {
                 startActivity(Intent(Settings.ACTION_SETTINGS))
             } catch (_: ActivityNotFoundException) {
@@ -119,5 +180,30 @@ class SettingsActivity : UIObjectActivity() {
                     .show()
             }
         }
+    }
+
+    /**
+     * Keep an authenticated parent session while they move into one of this screen's child flows,
+     * but explicitly close it when Android is told that the user is leaving this task (Home,
+     * Recents, or another task). This avoids both a navigation PIN loop and a reusable Settings
+     * session after the parent flow has been left.
+     */
+    override fun onUserLeaveHint() {
+        if (requiresParentAuthorization()) {
+            pinGateShown = false
+            ParentAuthorization.invalidate()
+            binding.root.visibility = View.INVISIBLE
+        }
+        super.onUserLeaveHint()
+    }
+
+    override fun onDestroy() {
+        // Back, Close, and an external caller finishing this exported entry point do not always
+        // produce onUserLeaveHint(). Do not leave a reusable parent proof behind after this flow
+        // has ended; normal child activities keep this Activity alive and retain the session.
+        if (isFinishing && requiresParentAuthorization()) {
+            ParentAuthorization.invalidate()
+        }
+        super.onDestroy()
     }
 }

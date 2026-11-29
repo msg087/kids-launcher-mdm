@@ -45,6 +45,11 @@
     <string name="settings_mdm_device_token_key" translatable="false">mdm.device_token</string>
     <string name="settings_mdm_enrolled_key" translatable="false">mdm.enrolled</string>
     <string name="settings_mdm_kid_mode_policy_key" translatable="false">mdm.kid_mode_policy</string>
+    <string name="settings_mdm_policy_authority_identity_key" translatable="false">mdm.policy_authority_identity</string>
+    <string name="settings_mdm_blocked_dns_event_overflow_count_key" translatable="false">mdm.blocked_dns_event_overflow_count</string>
+    <string name="settings_mdm_parent_event_queue_json_key" translatable="false">mdm.parent_event_queue_json</string>
+    <string name="settings_mdm_parent_event_quarantine_json_key" translatable="false">mdm.parent_event_quarantine_json</string>
+    <string name="settings_mdm_parent_event_overflow_count_key" translatable="false">mdm.parent_event_overflow_count</string>
     <string name="settings_mdm_lock_reason_key" translatable="false">mdm.lock_reason</string>
     <string name="settings_mdm_kiosk_enabled_key" translatable="false">mdm.kiosk_enabled</string>
     <string name="settings_mdm_override_pin_hash_key" translatable="false">mdm.override_pin_hash</string>

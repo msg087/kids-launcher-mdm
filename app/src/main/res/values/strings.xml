@@ -34,6 +34,7 @@
     <string name="quick_controls_empty">Nothing has been turned on for this screen yet.</string>
     <string name="quick_controls_manage_networks">Manage networks</string>
     <string name="quick_controls_manage_devices">Manage devices</string>
+    <string name="quick_controls_change_failed">That change wasn’t accepted by this tablet.</string>
     <string name="lock_unlock_code_locked_out">Too many wrong codes entered. Try again in 15 minutes.</string>
 
     <!--
@@ -44,6 +45,11 @@
     <string name="wifi_networks_title">WiFi networks</string>
     <string name="wifi_networks_scanning">Scanning…</string>
     <string name="wifi_networks_empty">No networks found. Tap Scan to try again.</string>
+    <string name="wifi_networks_wifi_disabled">Turn on Wi-Fi to look for networks.</string>
+    <string name="wifi_networks_location_disabled">Network scanning is unavailable because location is turned off by this device’s settings.</string>
+    <string name="wifi_networks_permission_denied">Network scanning is unavailable because this device does not allow the needed permission.</string>
+    <string name="wifi_networks_scan_throttled">Network scanning is temporarily unavailable. Wait a moment, then try again.</string>
+    <string name="wifi_networks_scan_unavailable">Network scanning is unavailable right now. Try again later.</string>
     <string name="wifi_networks_scan">Scan</string>
     <string name="wifi_networks_connected">Connected</string>
     <string name="wifi_networks_saved">Saved</string>
@@ -133,6 +139,8 @@
     <string name="app_group_paused">%1$s is paused</string>
 
     <string name="settings_gate_dialog_title">Enter code to open settings</string>
+    <string name="settings_gate_recovery_required">Parent recovery is required before settings can be opened.</string>
+    <string name="settings_gate_session_expired">Parent access expired. Enter the code again.</string>
 
     <string name="alert_cant_choose_home_screen">Failed to open the home screen chooser. You need to choose a homescreen manually in Android Settings.</string>
     <string name="toast_system_settings_unavailable">System settings aren\'t available right now.</string>
@@ -145,6 +153,17 @@
     <string name="list_title_view">All Apps</string>
     <string name="list_title_hidden">Hidden Apps</string>
     <string name="find_apps">Find apps</string>
+    <string name="home_setup_waiting_for_owner">This tablet still needs parent setup.</string>
+    <string name="home_setup_enrolling">Connecting this tablet to your family.</string>
+    <string name="home_setup_fetching_policy">Getting this tablet ready.</string>
+    <string name="home_setup_applying_controls">Checking this tablet’s safety controls.</string>
+    <string name="home_setup_recovery">A parent needs to finish setting up this tablet.</string>
+    <string name="home_setup_control_failed">This tablet needs parent attention: %1$s</string>
+    <string name="home_setup_wait_for_owner_detail">Finish Android’s device-owner setup, then return here.</string>
+    <string name="home_setup_retry_detail">Check the connection, then try again.</string>
+    <string name="home_setup_scan_new_qr_detail">Ask a parent to scan a new setup code.</string>
+    <string name="home_setup_contact_parent_detail">Ask a parent to check the tablet’s setup.</string>
+    <string name="home_setup_retry">Try again</string>
     <string name="find_apps_title">Find apps</string>
     <string name="find_apps_search_hint">Search for apps</string>
     <string name="find_apps_catalog">Catalog</string>
@@ -165,7 +184,7 @@
     <string name="find_apps_install">Install</string>
     <string name="find_apps_ask">Ask parent</string>
     <string name="find_apps_asked">Asked parent</string>
-    <string name="find_apps_installing">Installing…</string>
+    <string name="find_apps_installing">Waiting to install</string>
     <string name="find_apps_denied">Not allowed</string>
     <string name="find_apps_open">Open</string>
 

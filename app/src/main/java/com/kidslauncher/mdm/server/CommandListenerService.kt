@@ -4,6 +4,10 @@ import android.app.Notification
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -16,6 +20,9 @@ import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.launcherPreferencesReady
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import java.util.concurrent.TimeUnit
+import java.util.Calendar
+import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,10 +41,10 @@ private const val MAX_RECONNECT_DELAY_MS = 60_000L
 private const val NOT_ENROLLED_RETRY_DELAY_MS = 30_000L
 private const val PERIODIC_SYNC_INTERVAL_MS = 5 * 60 * 1000L
 
-/** How often [AppGroups.tick] re-checks app-group limits and allowed hours. A Handler delay, so
- * it pauses while the phone is asleep - nobody is using apps then, and the first tick after
- * waking catches up. */
+/** How often local cached-policy controls are rechecked. A Handler delay pauses in deep sleep;
+ * the first delivery after wake catches schedule edges up without waiting for a network or Home. */
 private const val APP_GROUP_TICK_INTERVAL_MS = 60 * 1000L
+private const val MIN_LOCAL_POLICY_DELAY_MS = 1_000L
 
 /** Three missed server keep-alives (sent every 15s) - see [CommandListenerService.buildClient]. */
 private const val STREAM_READ_TIMEOUT_MS = 45_000L
@@ -91,6 +98,27 @@ class CommandListenerService : Service() {
     private var stopped = false
     private var lockedMode = false
     private var bootLocationSent = false
+    private val reconciliation = RuntimeReconciliationState()
+    private val localPolicyTick = Runnable { runLocalPolicyTick() }
+    private val timeChangeReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            // These protected system broadcasts make cached wall-clock policies responsive even
+            // when the phone's clock/timezone changes between regular usage-limit ticks.
+            if (!lockedMode) requestLocalPolicyReevaluation()
+        }
+    }
+    private val networkWake = Runnable {
+        if (lockedMode) scope.launch { performLockedCheck(applicationContext, reportLocation = false) }
+        else requestReconciliation()
+    }
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
+            // Several capability churn callbacks accompany one Wi-Fi/cellular handoff.
+            handler.removeCallbacks(networkWake)
+            handler.postDelayed(networkWake, 1_000L)
+        }
+    }
 
     // Bumped whenever the current stream is deliberately abandoned (mode switch), so callbacks
     // from the old one - including the onFailure its own cancel() triggers - are ignored rather
@@ -130,11 +158,29 @@ class CommandListenerService : Service() {
         // if this doesn't happen in time; connect() below handles "not enrolled yet" on its own by
         // retrying rather than needing this to wait for that state first.
         startForeground(COMMAND_LISTENER_NOTIFICATION_ID, buildNotification())
+        LocateCommands.restoreInterruptedRing(applicationContext)
         lockedMode = !launcherPreferencesReady
+        try {
+            (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .registerDefaultNetworkCallback(networkCallback)
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "Network restoration callback unavailable", e)
+        }
         if (lockedMode) Log.i(LOG_TAG, "Starting in locked mode (before first unlock)")
+        ContextCompat.registerReceiver(
+            this,
+            timeChangeReceiver,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                addAction(Intent.ACTION_DATE_CHANGED)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         connect()
         schedulePeriodicSync()
-        scheduleAppGroupTick()
+        requestLocalPolicyReevaluation()
+        if (!lockedMode) requestReconciliation()
         if (!lockedMode) startUnifiedPushIfEnabled()
     }
 
@@ -162,15 +208,26 @@ class CommandListenerService : Service() {
         reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
         connect()
         schedulePeriodicSync()
-        scheduleAppGroupTick()
+        requestLocalPolicyReevaluation()
         startUnifiedPushIfEnabled()
         // Catch up right away on everything locked mode skipped (policy, enforcement, status).
-        scope.launch { performMdmSync(applicationContext) }
+        requestReconciliation()
     }
 
     override fun onDestroy() {
         stopped = true
         handler.removeCallbacksAndMessages(null)
+        try {
+            (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .unregisterNetworkCallback(networkCallback)
+        } catch (_: Exception) {
+            // Registration can fail on an unusual platform; there is then nothing to release.
+        }
+        try {
+            unregisterReceiver(timeChangeReceiver)
+        } catch (_: Exception) {
+            // Best effort: an unusual platform can reject dynamic registration.
+        }
         eventSource?.cancel()
         UnifiedPushRelay.stop()
         scope.cancel()
@@ -200,7 +257,7 @@ class CommandListenerService : Service() {
         // In normal mode HomeActivity brings tsnet up; in locked mode nothing else will, so this
         // does it first (off the main thread - it blocks for up to 30s). A failure just means the
         // stream below fails too and scheduleReconnect() retries both.
-        if (lockedMode && !TsnetClient.connected) {
+        if (lockedMode && BootState.usesPrivateTransport(credentials) && !TsnetClient.connected) {
             val generation = streamGeneration
             scope.launch {
                 TsnetClient.connectFromPreferences(applicationContext)
@@ -232,6 +289,11 @@ class CommandListenerService : Service() {
                     if (lockedMode && !bootLocationSent) {
                         bootLocationSent = true
                         scope.launch { performLockedCheck(applicationContext, reportLocation = true) }
+                    } else if (lockedMode) {
+                        scope.launch { performLockedCheck(applicationContext, reportLocation = false) }
+                    } else {
+                        // SSE has no history; every successful stream connection pulls current state.
+                        requestReconciliation()
                     }
                 }
 
@@ -242,7 +304,7 @@ class CommandListenerService : Service() {
                         scope.launch { performLockedCheck(applicationContext, reportLocation = false) }
                         return
                     }
-                    scope.launch { performMdmSync(applicationContext) }
+                    requestReconciliation()
                     // Own coroutine, not chained after performMdmSync above - journalSyncMutex
                     // already keeps this from overlapping itself, and a slow media upload
                     // shouldn't delay the next policy fetch.
@@ -272,7 +334,7 @@ class CommandListenerService : Service() {
                 if (lockedMode) {
                     scope.launch { performLockedCheck(applicationContext, reportLocation = false) }
                 } else {
-                    scope.launch { performMdmSync(applicationContext) }
+                    requestReconciliation()
                     scope.launch { performJournalSync(applicationContext) }
                     scope.launch { performBrowserHistorySync(applicationContext) }
                 }
@@ -282,26 +344,63 @@ class CommandListenerService : Service() {
         )
     }
 
-    /** Every minute in normal mode - never in locked mode, since [AppGroups.tick] reads
-     * [LauncherPreferences]. Runs off the main thread (it reads usage events and may make
-     * DevicePolicyManager calls). */
-    private fun scheduleAppGroupTick() {
+    /**
+     * Wall-clock edges use 05's exact transition hints; the delay is capped at a minute so a
+     * foreground app crossing a usage limit is still detected promptly. This is all cached/local.
+     */
+    private fun scheduleLocalPolicyTick(nextTransitionAt: Long? = null) {
         if (stopped) return
-        handler.postDelayed(
-            {
-                if (!lockedMode) scope.launch { AppGroups.tick(applicationContext) }
-                scheduleAppGroupTick()
-            },
-            APP_GROUP_TICK_INTERVAL_MS,
-        )
+        handler.removeCallbacks(localPolicyTick)
+        val untilTransition = nextTransitionAt?.minus(System.currentTimeMillis())
+        val delay = minOf(APP_GROUP_TICK_INTERVAL_MS, untilTransition ?: APP_GROUP_TICK_INTERVAL_MS)
+            .coerceAtLeast(MIN_LOCAL_POLICY_DELAY_MS)
+        handler.postDelayed(localPolicyTick, delay)
+    }
+
+    private fun requestLocalPolicyReevaluation() {
+        handler.removeCallbacks(localPolicyTick)
+        handler.post(localPolicyTick)
+    }
+
+    private fun runLocalPolicyTick() {
+        if (stopped) return
+        if (lockedMode) {
+            scheduleLocalPolicyTick()
+            return
+        }
+        scope.launch {
+            // No Home, network, download, or API call is involved here.
+            reevaluateLockReasonFromCache(applicationContext)
+            val now = Calendar.getInstance()
+            val lockTransition = KidModeEnforcer.nextTransitionAt(cachedPolicy(), now)
+            val groupTransition = AppGroups.tick(applicationContext)
+            val next = listOfNotNull(lockTransition, groupTransition).minOrNull()
+            handler.post { scheduleLocalPolicyTick(next) }
+        }
     }
 
     private fun scheduleReconnect() {
         if (stopped) return
-        handler.postDelayed({ connect() }, reconnectDelayMs)
+        val jitter = (reconnectDelayMs * Random.nextDouble(-0.2, 0.2)).toLong()
+        handler.postDelayed({ connect() }, (reconnectDelayMs + jitter).coerceAtLeast(1_000L))
         // Simple exponential backoff so a server that's genuinely down doesn't get hammered with
         // reconnect attempts every 5 seconds forever.
         reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(MAX_RECONNECT_DELAY_MS)
+    }
+
+    /** One active reconciliation plus one retained dirty pass; never an unbounded wake queue. */
+    private fun requestReconciliation() {
+        if (!reconciliation.request()) return
+        scope.launch {
+            try {
+                while (!stopped && reconciliation.nextPass()) performMdmSync(applicationContext)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Reconciliation failed; a later wake will retry", e)
+                reconciliation.failClosed()
+            }
+        }
     }
 
     companion object {

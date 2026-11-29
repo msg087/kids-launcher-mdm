@@ -19,6 +19,8 @@ data class TrackedAppUpdate(
     val name: String,
     val packageName: String,
     val releaseTag: String,
+    /** Immutable C1-C identity. Missing on a legacy server means this release is ineligible. */
+    val releaseId: String? = null,
     val downloadUrl: String,
     /** Bytes in [downloadUrl]'s file (server v0.24.5+) - with the splits' sizes, lets progress
      * and time left be measured in bytes rather than per file. */

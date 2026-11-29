@@ -51,6 +51,27 @@ object KidModeEnforcer {
         }
     }
 
+    /**
+     * First future local-clock transition that can change [evaluate], or null if no schedule or
+     * expiring override can do so in the next eight local days. Calendar.add handles overnight
+     * windows and DST gaps/repeated hours using the device timezone. Runtime owner 06 can schedule
+     * this exact instant or cheaply call reevaluate after a timezone/clock-change broadcast.
+     */
+    fun nextTransitionAt(policy: PolicyResponse?, now: Calendar): Long? {
+        policy ?: return null
+        val current = evaluate(policy, now)
+        val cursor = now.clone() as Calendar
+        cursor.set(Calendar.SECOND, 0)
+        cursor.set(Calendar.MILLISECOND, 0)
+        cursor.add(Calendar.MINUTE, 1)
+        repeat(8 * 24 * 60) {
+            if (evaluate(policy, cursor) != current) return cursor.timeInMillis
+            cursor.add(Calendar.MINUTE, 1)
+        }
+        val expiry = policy.lockOverrideUntilMs
+        return expiry?.takeIf { it > now.timeInMillis }
+    }
+
     /** [PolicyResponse.lockOverride] if it's a known value that hasn't expired yet, else null.
      * A null [PolicyResponse.lockOverrideUntilMs] means it holds until the parent clears it. */
     private fun activeLockOverride(policy: PolicyResponse, nowMillis: Long): String? {

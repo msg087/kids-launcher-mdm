@@ -11,7 +11,9 @@ private const val LOG_TAG = "TrackedAppUpdateState"
 @Serializable
 data class TrackedAppState(
     val lastInstalledTag: String? = null,
+    val lastInstalledReleaseId: String? = null,
     val lastFailedTag: String? = null,
+    val lastFailedReleaseId: String? = null,
     /** When [lastFailedTag] was recorded - lets [MdmSyncWorker.checkForTrackedAppUpdates] retry
      * automatically after a backoff window instead of skipping the same release forever. Null for
      * state persisted before this field existed, which is treated as "eligible to retry now" (see
@@ -21,6 +23,7 @@ data class TrackedAppState(
      * failure) - see [TrackedAppUpdateState.recordAttemptStarted]'s doc comment for what this
      * guards against. */
     val attemptStartedAtMs: Long? = null,
+    val operation: InstallOperation? = null,
 )
 
 /**
@@ -39,6 +42,7 @@ data class TrackedAppState(
  * present or unique across tracked apps.
  */
 object TrackedAppUpdateState {
+    private val lock = Any()
 
     fun load(): Map<String, TrackedAppState> {
         val raw = LauncherPreferences.mdm().trackedAppUpdateState() ?: return emptyMap()
@@ -65,21 +69,34 @@ object TrackedAppUpdateState {
             .commit()
     }
 
-    fun recordInstalled(context: Context, appKey: String, releaseTag: String) {
-        val state = load().toMutableMap()
-        state[appKey] = TrackedAppState(lastInstalledTag = releaseTag)
-        save(context, state)
+    private fun mutate(context: Context, appKey: String, transform: (TrackedAppState) -> TrackedAppState) =
+        synchronized(lock) {
+            val state = load().toMutableMap()
+            state[appKey] = transform(state[appKey] ?: TrackedAppState())
+            save(context, state)
+        }
+
+    fun recordInstalled(context: Context, appKey: String, releaseTag: String, releaseId: String) {
+        mutate(context, appKey) {
+            it.copy(
+                lastInstalledTag = releaseTag,
+                lastInstalledReleaseId = releaseId,
+                lastFailedTag = null,
+                lastFailedAtMs = null,
+                attemptStartedAtMs = null,
+            )
+        }
     }
 
-    fun recordFailed(context: Context, appKey: String, releaseTag: String) {
-        val state = load().toMutableMap()
-        val lastInstalledTag = state[appKey]?.lastInstalledTag
-        state[appKey] = TrackedAppState(
-            lastInstalledTag,
-            lastFailedTag = releaseTag,
-            lastFailedAtMs = System.currentTimeMillis(),
-        )
-        save(context, state)
+    fun recordFailed(context: Context, appKey: String, releaseTag: String, releaseId: String) {
+        mutate(context, appKey) { current ->
+            current.copy(
+                lastFailedTag = releaseTag,
+                lastFailedReleaseId = releaseId,
+                lastFailedAtMs = System.currentTimeMillis(),
+                attemptStartedAtMs = null,
+            )
+        }
     }
 
     /**
@@ -106,10 +123,7 @@ object TrackedAppUpdateState {
      * retries forever.
      */
     fun recordAttemptStarted(context: Context, appKey: String) {
-        val state = load().toMutableMap()
-        val current = state[appKey] ?: TrackedAppState()
-        state[appKey] = current.copy(attemptStartedAtMs = System.currentTimeMillis())
-        save(context, state)
+        mutate(context, appKey) { it.copy(attemptStartedAtMs = System.currentTimeMillis()) }
     }
 
     /** Clears an in-flight marker without touching `lastInstalledTag`/`lastFailedTag` - used for a
@@ -118,10 +132,26 @@ object TrackedAppUpdateState {
      * `lastFailedTag` itself - a transient download failure should still be retried next cycle,
      * not treated as a sticky "don't retry this release" the way a real install failure is. */
     fun clearAttempt(context: Context, appKey: String) {
-        val state = load().toMutableMap()
-        val current = state[appKey] ?: return
-        if (current.attemptStartedAtMs == null) return
-        state[appKey] = current.copy(attemptStartedAtMs = null)
-        save(context, state)
+        mutate(context, appKey) { it.copy(attemptStartedAtMs = null) }
     }
+
+    fun recordOperation(context: Context, appKey: String, operation: InstallOperation) =
+        mutate(context, appKey) { it.copy(attemptStartedAtMs = operation.createdAtMs, operation = operation) }
+
+    fun updateOperation(
+        context: Context,
+        appKey: String,
+        attemptId: String,
+        transform: (InstallOperation) -> InstallOperation,
+    ): InstallOperation? = synchronized(lock) {
+        val state = load().toMutableMap()
+        val current = state[appKey]?.operation
+        if (current == null || current.attemptId != attemptId) return@synchronized null
+        val updated = transform(current).copy(updatedAtMs = System.currentTimeMillis())
+        state[appKey] = state.getValue(appKey).copy(operation = updated)
+        save(context, state)
+        updated
+    }
+
+    fun operation(context: Context, appKey: String): InstallOperation? = load()[appKey]?.operation
 }

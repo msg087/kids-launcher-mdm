@@ -23,8 +23,18 @@ class AppUninstallReceiver : BroadcastReceiver() {
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
         val packageName = intent.getStringExtra(APP_UNINSTALL_PACKAGE_NAME_EXTRA)
 
-        if (status == PackageInstaller.STATUS_SUCCESS) {
+        val absent = packageName?.let {
+            runCatching {
+                context.packageManager.getApplicationInfo(it, 0)
+                false
+            }.getOrDefault(true)
+        } ?: false
+        if (status == PackageInstaller.STATUS_SUCCESS && absent) {
             Log.i(LOG_TAG, "Uninstalled $packageName successfully")
+        } else if (absent) {
+            // Android can report a non-success for an already-removed package. Absence is the
+            // converged result, unlike a callback status alone.
+            Log.i(LOG_TAG, "Uninstall of $packageName already converged (status=$status)")
         } else {
             Log.w(LOG_TAG, "Uninstall of $packageName failed: status=$status message=$message")
         }

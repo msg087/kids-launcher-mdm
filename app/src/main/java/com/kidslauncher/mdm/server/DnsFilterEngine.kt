@@ -2,18 +2,30 @@ package com.kidslauncher.mdm.server
 
 import android.content.Context
 import android.util.Log
+import android.util.AtomicFile
 import java.io.EOFException
 import java.io.File
 import java.io.InputStream
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import kotlinx.serialization.Serializable
 
 private const val LOG_TAG = "DnsFilterEngine"
-private const val BLOCKLIST_FILE = "dns_blocklist.tsv"
-private const val VERSION_FILE = "dns_blocklist_version.txt"
+private const val SNAPSHOT_FILE = "dns_blocklist.snapshot"
+private const val MAX_DOMAINS = 500_000
+private const val MAX_DOMAIN_LENGTH = 253
+private const val MAX_DNS_MESSAGE_BYTES = 32 * 1024
+
+@Serializable
+private data class CachedBlocklistSnapshot(
+    val version: String,
+    val domains: Map<String, String>,
+    val allowedDomains: Set<String> = emptySet(),
+)
 
 /**
  * The launcher's on-device ad/content blocklist. [KidVpnService] is the actual DNS interception
@@ -21,7 +33,7 @@ private const val VERSION_FILE = "dns_blocklist_version.txt"
  * the compiled blocklist data, the block/allow decision for a given domain, and forwarding
  * allowed queries upstream over DNS-over-TLS to the admin-configured public resolver.
  *
- * The compiled list (potentially 100k+ domains) is cached to a plain tab-separated file in
+ * The compiled list (potentially 100k+ domains) is cached as one atomic snapshot in
  * [Context.filesDir] rather than SharedPreferences, which isn't designed for blobs this large.
  * Only re-fetched from the server when [PolicyResponse.dnsFilterVersion][com.kidslauncher.mdm.server.dto.PolicyResponse]
  * changes - see [refreshIfNeeded], called from [MdmSyncWorker] after every policy fetch - so a
@@ -34,6 +46,9 @@ object DnsFilterEngine {
     private var blockedDomains: Map<String, String> = emptyMap()
 
     @Volatile
+    private var allowedDomains: Set<String> = emptySet()
+
+    @Volatile
     private var loadedVersion: String? = null
 
     private val upstreamServers = mapOf(
@@ -44,25 +59,23 @@ object DnsFilterEngine {
     /** Loads whatever's cached on disk into memory - call once when [KidVpnService] starts, before
      * the packet loop begins (a device reboot restarts the service with an empty in-memory map,
      * independent of whether a sync has happened yet this boot). No-ops if nothing's cached yet -
-     * the filter simply blocks nothing until the first successful sync populates it, matching this
-     * project's established policy-cache-miss handling elsewhere (fails open on missing data, not
-     * closed, since there is no safe "assume blocked" default without a real list to check against). */
+     * the filter reports no locally validated snapshot rather than claiming protection is active. */
     fun loadFromDisk(context: Context) {
         try {
-            val listFile = File(context.filesDir, BLOCKLIST_FILE)
-            if (!listFile.exists()) return
-            val map = HashMap<String, String>()
-            listFile.bufferedReader().useLines { lines ->
-                for (line in lines) {
-                    val tab = line.indexOf('\t')
-                    if (tab <= 0) continue
-                    map[line.substring(0, tab)] = line.substring(tab + 1)
-                }
+            val file = File(context.filesDir, SNAPSHOT_FILE)
+            if (!file.exists()) {
+                Log.w(LOG_TAG, "No validated DNS blocklist snapshot is cached")
+                return
             }
-            blockedDomains = map
-            val versionFile = File(context.filesDir, VERSION_FILE)
-            loadedVersion = if (versionFile.exists()) versionFile.readText().trim() else null
-            Log.i(LOG_TAG, "Loaded ${map.size} blocked domains from disk (version=$loadedVersion)")
+            val snapshot = ServerJson.decodeFromString<CachedBlocklistSnapshot>(file.readText())
+            if (snapshot.version.isBlank() || !isValidSnapshot(snapshot.domains, snapshot.allowedDomains)) {
+                Log.w(LOG_TAG, "Ignoring invalid DNS blocklist snapshot")
+                return
+            }
+            blockedDomains = snapshot.domains.toMap()
+            allowedDomains = snapshot.allowedDomains.toSet()
+            loadedVersion = snapshot.version
+            Log.i(LOG_TAG, "Loaded ${snapshot.domains.size} blocked domains from disk (version=$loadedVersion)")
         } catch (e: Exception) {
             Log.w(LOG_TAG, "Failed to load cached blocklist", e)
         }
@@ -80,20 +93,38 @@ object DnsFilterEngine {
             val categories = response.body() ?: return
 
             val map = HashMap<String, String>()
-            val listFile = File(context.filesDir, BLOCKLIST_FILE)
-            listFile.bufferedWriter().use { writer ->
-                for (cat in categories) {
-                    for (domain in cat.domains) {
-                        map[domain] = cat.category
-                        writer.write(domain)
-                        writer.write("\t")
-                        writer.write(cat.category)
-                        writer.write("\n")
+            val allowed = HashSet<String>()
+            for (cat in categories) {
+                if (cat.category.length !in 1..128) return
+                for (rawDomain in cat.domains) {
+                    val domain = normalizeDomain(rawDomain) ?: continue
+                    if (map.size >= MAX_DOMAINS && domain !in map) {
+                        Log.w(LOG_TAG, "Rejected oversized DNS blocklist")
+                        return
                     }
+                    map[domain] = cat.category
+                }
+                for (rawDomain in cat.allowDomains) {
+                    val domain = normalizeDomain(rawDomain) ?: continue
+                    allowed.add(domain)
                 }
             }
-            File(context.filesDir, VERSION_FILE).writeText(newVersion)
-            blockedDomains = map
+            if (!isValidSnapshot(map, allowed)) {
+                Log.w(LOG_TAG, "Rejected invalid DNS blocklist response")
+                return
+            }
+            val snapshot = CachedBlocklistSnapshot(newVersion, map, allowed)
+            val atomicFile = AtomicFile(File(context.filesDir, SNAPSHOT_FILE))
+            val stream = atomicFile.startWrite()
+            try {
+                stream.write(ServerJson.encodeToString(snapshot).toByteArray(Charsets.UTF_8))
+                atomicFile.finishWrite(stream)
+            } catch (e: Exception) {
+                atomicFile.failWrite(stream)
+                throw e
+            }
+            blockedDomains = map.toMap()
+            allowedDomains = allowed.toSet()
             loadedVersion = newVersion
             Log.i(LOG_TAG, "Refreshed blocklist: ${map.size} domains (version=$newVersion)")
         } catch (e: Exception) {
@@ -105,9 +136,13 @@ object DnsFilterEngine {
      * so a block entry for "example.com" also matches "ads.example.com" - returns the matched
      * category, or null if not blocked. */
     fun classify(domainRaw: String): String? {
-        val domain = domainRaw.trimEnd('.').lowercase()
+        val domain = normalizeDomain(domainRaw) ?: return null
         var start = 0
         while (start < domain.length) {
+            // Check exceptions before blocks at every suffix. Thus allowing
+            // child.blocked.example overrides blocked.example, but does not
+            // allow sibling.blocked.example.
+            if (allowedDomains.contains(domain.substring(start))) return null
             blockedDomains[domain.substring(start)]?.let { return it }
             val dot = domain.indexOf('.', start)
             if (dot < 0) break
@@ -137,10 +172,17 @@ object DnsFilterEngine {
      * SSLSocket does not do this by default unless explicitly configured, unlike HttpsURLConnection).
      */
     fun resolveUpstream(query: ByteArray, upstream: String, protectSocket: (Socket) -> Boolean): ByteArray? {
+        if (query.size !in 12..MAX_DNS_MESSAGE_BYTES) {
+            Log.w(LOG_TAG, "Dropped invalid-size DNS query (${query.size} bytes)")
+            return null
+        }
         val (ip, tlsHostname) = upstreamServers[upstream] ?: upstreamServers.getValue("cloudflare")
         return try {
             Socket().use { plain ->
-                protectSocket(plain)
+                if (!protectSocket(plain)) {
+                    Log.w(LOG_TAG, "VPN refused to protect upstream DNS socket")
+                    return null
+                }
                 plain.connect(InetSocketAddress(ip, 853), 5000)
                 // SSLSocketFactory.getDefault()'s *declared* return type is the base SocketFactory
                 // class (a real JDK API quirk, not a typo) - createSocket(Socket, String, int,
@@ -165,6 +207,9 @@ object DnsFilterEngine {
                     val lenBytes = ByteArray(2)
                     readFully(input, lenBytes)
                     val respLen = ((lenBytes[0].toInt() and 0xFF) shl 8) or (lenBytes[1].toInt() and 0xFF)
+                    if (respLen !in 12..MAX_DNS_MESSAGE_BYTES) {
+                        throw IOException("upstream DNS response has invalid size: $respLen")
+                    }
                     val resp = ByteArray(respLen)
                     readFully(input, resp)
                     resp
@@ -180,8 +225,26 @@ object DnsFilterEngine {
         var offset = 0
         while (offset < buf.size) {
             val n = input.read(buf, offset, buf.size - offset)
-            if (n < 0) throw EOFException("upstream closed connection mid-response")
+            if (n <= 0) throw EOFException("upstream closed connection mid-response")
             offset += n
         }
     }
+
+    private fun normalizeDomain(raw: String): String? {
+        val domain = raw.trim().trimEnd('.').lowercase()
+        if (domain.isEmpty() || domain.length > MAX_DOMAIN_LENGTH || ".." in domain || '.' !in domain) return null
+        if (domain.split('.').any { label ->
+                label.isEmpty() || label.length > 63 || label.startsWith('-') || label.endsWith('-') ||
+                    label.any { !(it in 'a'..'z' || it in '0'..'9' || it == '-') }
+            }
+        ) return null
+        return domain
+    }
+
+    private fun isValidSnapshot(domains: Map<String, String>, allowed: Set<String>): Boolean =
+        domains.size <= MAX_DOMAINS &&
+            domains.all { (domain, category) ->
+                normalizeDomain(domain) == domain && category.isNotBlank() && category.length <= 128
+            } &&
+            allowed.all { normalizeDomain(it) == it }
 }

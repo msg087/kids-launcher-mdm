@@ -37,13 +37,50 @@ class AppInstallReceiver : BroadcastReceiver() {
         val installName = intent.getStringExtra(APP_INSTALL_NAME_EXTRA) ?: installKey ?: "app"
         val isLauncher = intent.getBooleanExtra(APP_INSTALL_IS_LAUNCHER_EXTRA, false)
         val releaseTag = intent.getStringExtra(APP_INSTALL_RELEASE_TAG_EXTRA)
+        val attemptId = intent.getStringExtra(APP_INSTALL_ATTEMPT_ID_EXTRA)
+        val expectedPackage = intent.getStringExtra(APP_INSTALL_PACKAGE_NAME_EXTRA)
         val appId = installKey?.toLongOrNull()
+        val operation = installKey?.let { TrackedAppUpdateState.operation(context, it) }
+
+        // The PendingIntent is mutable for PackageInstaller's result extras. Its own static
+        // extras are therefore untrusted: only a matching persisted operation may mutate state.
+        if (operation == null || attemptId == null || operation.attemptId != attemptId ||
+            operation.sessionId != intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, operation.sessionId ?: -1) ||
+            expectedPackage != operation.packageName
+        ) {
+            Log.w(LOG_TAG, "Ignoring stale or unowned install callback")
+            return
+        }
+        val currentIdentity = operation.canonicalServer?.let {
+            currentInstallAuthorityIdentity(context, it)
+        }
+        if (currentIdentity == null ||
+            currentIdentity.canonicalServer != operation.canonicalServer ||
+            currentIdentity.enrollmentGeneration != operation.enrollmentGeneration
+        ) {
+            TrackedAppUpdateState.updateOperation(context, installKey, attemptId) {
+                it.copy(
+                    state = InstallOperationState.QUARANTINED,
+                    failureReason = "Callback belongs to an unknown enrollment identity",
+                )
+            }
+            Log.w(LOG_TAG, "Quarantined callback for an old or unknown enrollment identity")
+            return
+        }
 
         when (status) {
             PackageInstaller.STATUS_SUCCESS -> {
-                Log.i(LOG_TAG, "Installed $installKey successfully ($releaseTag)")
-                if (installKey != null && releaseTag != null) {
-                    TrackedAppUpdateState.recordInstalled(context, installKey, releaseTag)
+                val installed = installedMatches(context, operation)
+                if (!installed) {
+                    fail(context, operation, "Android reported success but installed package does not match")
+                    return
+                }
+                Log.i(LOG_TAG, "Installed $installKey successfully (${operation.releaseId})")
+                TrackedAppUpdateState.updateOperation(context, installKey, attemptId) {
+                    it.copy(state = InstallOperationState.INSTALLED)
+                }
+                if (releaseTag != null) {
+                    TrackedAppUpdateState.recordInstalled(context, installKey, releaseTag, operation.releaseId)
                 }
                 appId?.let { notifyAppInstallResult(context, it, installName, success = true) }
             }
@@ -52,14 +89,21 @@ class AppInstallReceiver : BroadcastReceiver() {
                 // there's nothing this receiver can silently do about it - just log for
                 // visibility rather than leaving the downloaded file behind unexplained. Leaves
                 // the "Installing..." notification as-is - this isn't a resolved failure.
-                Log.w(LOG_TAG, "Install of $installKey requires user action unexpectedly: $message")
+                Log.w(LOG_TAG, "Install of $installKey requires parent action: $message")
+                TrackedAppUpdateState.updateOperation(context, installKey, attemptId) {
+                    it.copy(state = InstallOperationState.NEEDS_PARENT_ACTION, failureReason = message)
+                }
+                appId?.let { notifyAppInstallResult(context, it, installName, success = false) }
             }
             else -> {
                 Log.w(LOG_TAG, "Install of $installKey failed: status=$status message=$message")
                 // Remembering the failed tag stops the next sync from re-attempting the exact
                 // same doomed install every 2 minutes forever.
-                if (installKey != null && releaseTag != null) {
-                    TrackedAppUpdateState.recordFailed(context, installKey, releaseTag)
+                TrackedAppUpdateState.updateOperation(context, installKey, attemptId) {
+                    it.copy(state = InstallOperationState.FAILED, failureReason = message)
+                }
+                if (releaseTag != null) {
+                    TrackedAppUpdateState.recordFailed(context, installKey, releaseTag, operation.releaseId)
                 }
                 appId?.let { notifyAppInstallResult(context, it, installName, success = false) }
                 appId?.let {
@@ -75,8 +119,15 @@ class AppInstallReceiver : BroadcastReceiver() {
         // packageName == context.packageName comparison - a tracked app's package name is optional
         // now (see kid-phone-server's tracked_app_add.html) and can't be trusted for this.
         if (status != PackageInstaller.STATUS_SUCCESS || !isLauncher) {
-            apkPaths.forEach { File(it).delete() }
+            operation.artifactPaths.forEach { File(it).delete() }
         }
+    }
+
+    private fun fail(context: Context, operation: InstallOperation, reason: String) {
+        TrackedAppUpdateState.updateOperation(context, operation.installKey, operation.attemptId) {
+            it.copy(state = InstallOperationState.FAILED, failureReason = reason)
+        }
+        operation.artifactPaths.forEach { File(it).delete() }
     }
 
     /**
@@ -96,10 +147,13 @@ class AppInstallReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                createMdmApi(serverUrl, deviceToken)
+                val response = createMdmApi(serverUrl, deviceToken)
                     .reportInstallProgress(
                         InstallProgressReport(trackedAppId, percent = 0, failed = true, message = reason)
                     )
+                if (!response.isSuccessful) {
+                    Log.w(LOG_TAG, "Install failure report rejected: HTTP ${response.code()}")
+                }
             } catch (e: Exception) {
                 Log.w(LOG_TAG, "Failed to report install failure", e)
             } finally {

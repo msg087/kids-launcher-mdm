@@ -13,12 +13,20 @@ import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.apps.AbstractAppInfo.Companion.INVALID_USER
 import com.kidslauncher.mdm.apps.AppInfo
 import com.kidslauncher.mdm.apps.DetailedAppInfo
+import com.kidslauncher.mdm.server.canLaunchChildApp
 import com.kidslauncher.mdm.ui.list.apps.openSettings
 
 class AppAction(val app: AppInfo) {
 
     fun invoke(context: Context, rect: Rect? = null): Boolean {
         val packageName = app.packageName
+        // Drawer rows, pinned shortcuts, search/discovery and any future launcher-owned surface
+        // converge here. UI filtering is only presentation; policy must be checked at the actual
+        // launch boundary as well.
+        if (!canLaunchChildApp(context, packageName)) {
+            Toast.makeText(context, R.string.toast_cant_launch_app, Toast.LENGTH_LONG).show()
+            return false
+        }
         if (app.user != INVALID_USER) {
             val launcherApps =
                 context.getSystemService(Service.LAUNCHER_APPS_SERVICE) as LauncherApps

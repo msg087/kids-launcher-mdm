@@ -216,7 +216,13 @@ internal object PermissionPolicyEnforcer {
 
     private fun restoreDefault(dpm: DevicePolicyManager, admin: ComponentName, context: Context, packageName: String, permission: String, results: MutableList<PermissionResult>, detail: String): Boolean {
         try {
-            context.packageManager.getPackageInfo(packageName, 0)
+            // Hidden applications are deliberately absent from ordinary PackageManager queries.
+            // They still exist and can still carry a DPM grant that must be restored when a rule
+            // is removed; only a MATCH_UNINSTALLED lookup failing is evidence of a real uninstall.
+            context.packageManager.getPackageInfo(
+                packageName,
+                PackageManager.PackageInfoFlags.of(PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong()),
+            )
         } catch (_: PackageManager.NameNotFoundException) {
             // Server-driven/package-manager uninstall already removed the grant with its package.
             results += PermissionResult(packageName, permission, "default", "skipped", "package no longer installed")

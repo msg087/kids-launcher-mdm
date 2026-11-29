@@ -8,9 +8,9 @@ import android.util.Log
 private const val LOG_TAG = "LockedBootReceiver"
 
 /**
- * Starts [CommandListenerService] in locked mode on `LOCKED_BOOT_COMPLETED` - the earliest point
- * after a reboot, before the first unlock - so Find My Device keeps working on a phone that has
- * rebooted and is sitting at its lock screen. Deliberately not started from
+ * Starts [CommandListenerService] on the boot-complete broadcasts. `LOCKED_BOOT_COMPLETED` covers
+ * before-first-unlock devices; the ordinary boot broadcast is a backstop for platforms that only
+ * deliver that later. Deliberately not started from
  * [com.kidslauncher.mdm.Application.onCreate] instead: that runs during boot itself (HomeActivity is
  * the HOME screen boot waits on), and tsnet's native code crashing there could stall boot, whereas
  * by `LOCKED_BOOT_COMPLETED` boot has already finished and a crash only costs this service (with
@@ -21,9 +21,14 @@ private const val LOG_TAG = "LockedBootReceiver"
  */
 class LockedBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_LOCKED_BOOT_COMPLETED) return
-        if (BootState.credentials(context) == null || !TsnetClient.hasSavedIdentity(context)) {
-            Log.i(LOG_TAG, "Not enrolled or not joined to the tailnet yet - nothing to start")
+        if (intent.action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
+            intent.action != Intent.ACTION_BOOT_COMPLETED
+        ) return
+        val credentials = BootState.credentials(context)
+        if (credentials == null ||
+            (BootState.usesPrivateTransport(credentials) && !TsnetClient.hasSavedIdentity(context))
+        ) {
+            Log.i(LOG_TAG, "Not enrolled or private transport identity unavailable - nothing to start")
             return
         }
         CommandListenerService.start(context)

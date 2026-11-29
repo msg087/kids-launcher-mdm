@@ -6,6 +6,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
 import java.net.Proxy
+import java.net.URI
 import java.util.concurrent.TimeUnit
 
 private const val LOG_TAG = "DirectDownloader"
@@ -26,28 +27,56 @@ object DirectDownloader {
             .proxy(Proxy.NO_PROXY)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(true)
-            // GitHub's links redirect to its download servers - over https only.
+            .followRedirects(false)
             .followSslRedirects(false)
             .build()
     }
 
     /** Opens [file]'s link, or null (logged) if it isn't https or the source said no. */
-    fun open(file: DirectDownloadFile): ResponseBody? {
-        if (!file.url.startsWith("https://")) {
+    fun open(file: DirectDownloadFile, source: String): ResponseBody? {
+        if (!isAllowedOrigin(file.url, source)) {
             Log.w(LOG_TAG, "Not an https link, skipping direct download")
             return null
         }
-        val response = client.newCall(Request.Builder().url(file.url).build()).execute()
-        if (!response.isSuccessful) {
-            Log.w(LOG_TAG, "Direct download refused: HTTP ${response.code}")
-            response.close()
-            return null
+        var url = file.url
+        repeat(MAX_REDIRECTS + 1) {
+            val response = client.newCall(Request.Builder().url(url).build()).execute()
+            if (response.isRedirect) {
+                val next = response.header("Location")
+                response.close()
+                val resolved = next?.let { URI(url).resolve(it).toString() }
+                if (resolved.isNullOrBlank() || !isAllowedOrigin(resolved, source)) {
+                    Log.w(LOG_TAG, "Direct download redirect rejected")
+                    return null
+                }
+                url = resolved
+                return@repeat
+            }
+            if (!response.isSuccessful) {
+                Log.w(LOG_TAG, "Direct download refused: HTTP ${response.code}")
+                response.close()
+                return null
+            }
+            return response.body
         }
-        return response.body
+        Log.w(LOG_TAG, "Direct download exceeded redirect limit")
+        return null
     }
 
     /** True when a finished download is exactly [file]. */
     fun matches(file: DirectDownloadFile, bytes: Long, sha256: String): Boolean =
         bytes == file.size && sha256.equals(file.sha256, ignoreCase = true)
+
+    private fun isAllowedOrigin(url: String, source: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+        if (URI(url).scheme != "https") return false
+        return when (source) {
+            "github" -> host == "github.com" || host.endsWith(".github.com") ||
+                host.endsWith(".githubusercontent.com")
+            "google_play" -> host.endsWith(".google.com") || host.endsWith(".googleusercontent.com")
+            else -> false
+        }
+    }
 }
+
+private const val MAX_REDIRECTS = 5

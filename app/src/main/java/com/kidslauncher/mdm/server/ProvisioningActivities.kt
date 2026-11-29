@@ -52,11 +52,10 @@ class ProvisioningModeActivity : Activity() {
 
 /**
  * `ADMIN_POLICY_COMPLIANCE` handler - the setup wizard launches this once Device Owner has been
- * granted, and won't finish provisioning until it returns [RESULT_OK]. Kicks off the same
- * auto-enroll [MdmDeviceAdminReceiver.onProfileProvisioningComplete] does (deduplicated in
- * [applyNativeProvisioningExtrasOnce]) and returns immediately rather than holding the setup
- * wizard on the tailnet connect + enroll round-trip - policy is applied on the launcher's normal
- * first sync after setup finishes anyway.
+ * granted, and won't finish provisioning until it returns [RESULT_OK]. Android setup success is
+ * deliberately withheld until enrollment, a first policy, and mandatory local application have
+ * been observed. A failure leaves setup protected and returns canceled for the wizard's recovery
+ * route; it must never fall through into ordinary child Home.
  */
 class ProvisioningComplianceActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,8 +65,12 @@ class ProvisioningComplianceActivity : Activity() {
         if (intent.adminExtrasBundle() == null) {
             SetupDiagnostics.record(this, "No QR bundle on compliance intent; checking saved handoff")
         }
-        applyNativeProvisioningExtrasOnce(this, intent.adminExtrasBundle())
-        setResult(RESULT_OK)
-        finish()
+        applyNativeProvisioningExtrasOnce(this, intent.adminExtrasBundle()) {
+            runOnUiThread {
+                val readiness = setupReadiness(this)
+                setResult(if (readiness.childUsePermitted) RESULT_OK else RESULT_CANCELED)
+                finish()
+            }
+        }
     }
 }

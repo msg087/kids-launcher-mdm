@@ -16,6 +16,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.preferences.LauncherPreferences
+import com.kidslauncher.mdm.server.ParentAuthorization
 import com.kidslauncher.mdm.server.createMdmApi
 import com.kidslauncher.mdm.server.dto.PlaySignInRequest
 import kotlinx.coroutines.CoroutineScope
@@ -63,6 +64,13 @@ class PlaySignInActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // This activity is not exported, but it still performs an administrative mutation. Keep
+        // its boundary explicit so an internal navigation path cannot outlive the parent session.
+        if (!ParentAuthorization.hasValidSession()) {
+            Toast.makeText(this, R.string.settings_gate_session_expired, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         setTitle(R.string.play_signin_title)
 
         status = TextView(this).apply {
