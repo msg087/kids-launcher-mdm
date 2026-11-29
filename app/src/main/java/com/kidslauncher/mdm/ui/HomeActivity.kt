@@ -1,6 +1,7 @@
 package com.kidslauncher.mdm.ui
 
 import android.app.ActivityManager
+import android.app.admin.DevicePolicyManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,7 +14,8 @@ import android.os.Looper
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
-import android.widget.FrameLayout
+import android.widget.TextView
+import android.view.Gravity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
@@ -111,7 +113,12 @@ class HomeActivity : UIObjectActivity() {
         })
 
         if (bootLocked) {
-            setContentView(FrameLayout(this))
+            setContentView(TextView(this).apply {
+                gravity = Gravity.CENTER
+                setText(R.string.home_unlock_first)
+                setTextColor(android.graphics.Color.WHITE)
+                setBackgroundColor(android.graphics.Color.BLACK)
+            })
             waitForUnlock()
             return
         }
@@ -228,7 +235,7 @@ class HomeActivity : UIObjectActivity() {
         if (!LauncherPreferences.internal().started()) {
             LauncherPreferences.internal().started(true)
             LauncherPreferences.internal().startedTime(System.currentTimeMillis() / 1000L)
-            setDefaultHomeScreen(this, checkDefault = true)
+            if (isManagedOwner()) setDefaultHomeScreen(this, checkDefault = true)
             requestNotificationPermission(this)
         }
 
@@ -306,6 +313,18 @@ class HomeActivity : UIObjectActivity() {
             return
         }
 
+        if (readiness.failedControl == "missing_bootstrap" && !isManagedOwner()) {
+            binding.homeSetupMessage.setText(R.string.home_setup_waiting_for_owner)
+            binding.homeSetupDetail.setText(R.string.home_setup_unmanaged_detail)
+            binding.homeSetupAction.apply {
+                setText(R.string.home_choose_launcher)
+                visibility = View.VISIBLE
+                isEnabled = true
+                setOnClickListener { if (!isManagedOwner()) setDefaultHomeScreen(this@HomeActivity) }
+            }
+            return
+        }
+
         binding.homeSetupMessage.setText(
             when (readiness.phase) {
                 SetupPhase.WAITING_FOR_OWNER -> R.string.home_setup_waiting_for_owner
@@ -328,10 +347,15 @@ class HomeActivity : UIObjectActivity() {
             },
         )
         val canRetry = readiness.nextAction == SetupAction.RETRY_NETWORK && readiness.retryable
+        binding.homeSetupAction.setText(R.string.home_setup_retry)
+        binding.homeSetupAction.setOnClickListener { retryReadinessIfAllowed() }
         binding.homeSetupAction.isEnabled = canRetry
         binding.homeSetupAction.visibility = if (canRetry) View.VISIBLE else View.GONE
         binding.homeSetupAction.tag = readiness
     }
+
+    private fun isManagedOwner() =
+        getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(packageName)
 
     private fun retryReadinessIfAllowed() {
         val readiness = binding.homeSetupAction.tag as? SetupReadiness ?: return

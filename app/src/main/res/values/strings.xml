@@ -164,6 +164,12 @@
     <string name="home_setup_scan_new_qr_detail">Ask a parent to scan a new setup code.</string>
     <string name="home_setup_contact_parent_detail">Ask a parent to check the tablet’s setup.</string>
     <string name="home_setup_retry">Try again</string>
+    <string name="compliance_checking">Finishing managed tablet setup. Connecting to the server and checking required controls…</string>
+    <string name="compliance_parent_policy">On the parent dashboard, open this device and apply its app list, or select Activate empty app list. Then tap Try again here.</string>
+    <string name="compliance_back">Return to Android setup</string>
+    <string name="home_unlock_first">Unlock Android to start the launcher.</string>
+    <string name="home_setup_unmanaged_detail">Installing the APK does not enroll this tablet. Use Android’s device setup wizard with the parent’s provisioning QR. To keep using this tablet without management, select your previous Home app.</string>
+    <string name="home_choose_launcher">Choose Home app</string>
     <string name="find_apps_title">Find apps</string>
     <string name="find_apps_search_hint">Search for apps</string>
     <string name="find_apps_catalog">Catalog</string>

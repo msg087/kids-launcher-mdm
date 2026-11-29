@@ -232,7 +232,10 @@ private suspend fun reconcileProvisioningLocked(context: Context): Result<Unit> 
     }
 
     SetupStore.write(context, operation.copy(phase = SetupPhase.FETCHING_INITIAL_POLICY, failureCode = null))
-    val policyFetched = performMdmSync(context)
+    // On first contact the server can withhold an empty allowlist until it receives the
+    // launcher's capabilities in the status POST at the end of that same sync. Fetch again
+    // once, rather than canceling Android's provisioning wizard after a successful check-in.
+    val policyFetched = performMdmSync(context) || performMdmSync(context)
     if (!policyFetched || cachedPolicy() == null) {
         SetupStore.write(context, SetupLifecycle.failed(operation, "initial_policy_unavailable"))
         SetupDiagnostics.record(context, "initial_policy_unavailable")
