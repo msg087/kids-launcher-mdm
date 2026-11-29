@@ -968,10 +968,19 @@ private suspend fun fetchPolicy(api: MdmApi, failure: (String) -> Unit): PolicyR
         response.body().also { if (it == null) failure("policy_empty_response") }
     } catch (e: Exception) {
         if (e is CancellationException) throw e
-        failure(if (e is java.io.IOException) "policy_connection_failed" else "policy_response_invalid")
+        failure(policyFetchFailure(e))
         Log.w(LOG_TAG, "Policy fetch failed, falling back to cache", e)
         null
     }
+}
+
+internal fun policyFetchFailure(error: Exception): String = when (error) {
+    is java.net.UnknownHostException -> "policy_dns_failed"
+    is javax.net.ssl.SSLException -> "policy_tls_failed"
+    is java.io.InterruptedIOException -> "policy_request_timeout"
+    is java.net.ConnectException, is java.net.NoRouteToHostException -> "policy_connect_failed"
+    is java.io.IOException -> "policy_connection_failed"
+    else -> "policy_response_invalid"
 }
 
 /**

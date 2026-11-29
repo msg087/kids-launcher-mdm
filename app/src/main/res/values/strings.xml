@@ -165,6 +165,10 @@
     <string name="home_setup_contact_parent_detail">Ask a parent to check the tablet’s setup.</string>
     <string name="home_setup_retry">Try again</string>
     <string name="home_setup_policy_connection">Kids MDM could not reach the policy server. Check the tablet’s connection, then try again.</string>
+    <string name="home_setup_policy_dns">The tablet could not look up the policy server’s address (DNS).</string>
+    <string name="home_setup_policy_tls">The secure connection to the policy server failed (TLS).</string>
+    <string name="home_setup_policy_timeout">The policy request timed out.</string>
+    <string name="home_setup_policy_connect_failed">The tablet could not connect to the policy server’s address.</string>
     <string name="home_setup_policy_http">The server could not deliver this tablet’s policy (HTTP %1$s).</string>
     <string name="home_setup_policy_rejected">The policy did not match the tablet’s accepted policy version or enrollment. Setup remains protected.</string>
     <string name="home_setup_kiosk_pending">Waiting for Android to pin Kids MDM as the managed Home screen.</string>

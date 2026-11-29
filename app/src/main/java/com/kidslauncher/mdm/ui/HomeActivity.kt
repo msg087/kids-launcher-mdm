@@ -28,6 +28,7 @@ import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.databinding.ActivityHomeBinding
 import com.kidslauncher.mdm.isUserUnlocked
 import com.kidslauncher.mdm.server.LockReason
+import com.kidslauncher.mdm.server.AppEnforcer
 import com.kidslauncher.mdm.server.TsnetClient
 import com.kidslauncher.mdm.server.reevaluateLockReasonFromCache
 import com.kidslauncher.mdm.openAppsList
@@ -303,9 +304,7 @@ class HomeActivity : UIObjectActivity() {
                 }
                 renderSetupReadiness(readiness)
                 if (readiness.phase == SetupPhase.APPLYING_MANDATORY_CONTROLS &&
-                    readiness.failedControl == "managed_kiosk_pending" && homeResumed &&
-                    androidSetupComplete(this@HomeActivity) && isManagedOwner() &&
-                    getSystemService(DevicePolicyManager::class.java).isLockTaskPermitted(packageName) &&
+                    homeResumed && AppEnforcer.canPinProtectedHome(this@HomeActivity) &&
                     getSystemService(ActivityManager::class.java).lockTaskModeState != ActivityManager.LOCK_TASK_MODE_LOCKED
                 ) {
                     try {
@@ -313,10 +312,13 @@ class HomeActivity : UIObjectActivity() {
                     } catch (e: RuntimeException) {
                         android.util.Log.w("HomeActivity", "Could not pin protected setup", e)
                     }
-                    if (getSystemService(ActivityManager::class.java).lockTaskModeState == ActivityManager.LOCK_TASK_MODE_LOCKED) {
-                        refreshSetupReadiness(reconcileIfPending = true)
-                        return@runOnUiThread
-                    }
+                    // startLockTask returns before some devices finish the transition.
+                    // Recheck once, without looping on a refused or user-pinned transition.
+                    refreshHandler.postDelayed({
+                        if (homeResumed && generation == readinessGeneration &&
+                            getSystemService(ActivityManager::class.java).lockTaskModeState == ActivityManager.LOCK_TASK_MODE_LOCKED
+                        ) refreshSetupReadiness(reconcileIfPending = true)
+                    }, 500)
                 }
                 if (reconcileIfPending && !readiness.childUsePermitted && readiness.failedControl != "missing_bootstrap") {
                     reconcileProvisioning(this@HomeActivity).invokeOnCompletion {
@@ -374,6 +376,10 @@ class HomeActivity : UIObjectActivity() {
             when {
                 failed == "server_setup_required" -> getString(R.string.compliance_parent_policy)
                 failed == "policy_connection_failed" -> getString(R.string.home_setup_policy_connection)
+                failed == "policy_dns_failed" -> getString(R.string.home_setup_policy_dns)
+                failed == "policy_tls_failed" -> getString(R.string.home_setup_policy_tls)
+                failed == "policy_request_timeout" -> getString(R.string.home_setup_policy_timeout)
+                failed == "policy_connect_failed" -> getString(R.string.home_setup_policy_connect_failed)
                 failed.startsWith("policy_http_") -> getString(R.string.home_setup_policy_http, failed.removePrefix("policy_http_"))
                 failed == "policy_authority_rejected" -> getString(R.string.home_setup_policy_rejected)
                 failed == "managed_kiosk_pending" -> getString(R.string.home_setup_kiosk_pending)

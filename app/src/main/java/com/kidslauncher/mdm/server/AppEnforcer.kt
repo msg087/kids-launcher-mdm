@@ -218,45 +218,64 @@ object AppEnforcer {
      * @return a stable failed-control code, or null when the observed setup controls converge.
      */
     internal fun mandatorySetupFailure(context: Context, policy: PolicyResponse?): String? {
-        val rejected = lastControlResults().filter {
-            it.outcome !in setOf("applied", "unchanged", "not_applicable")
-        }
-
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (!dpm.isDeviceOwnerApp(context.packageName)) return "device_owner_missing"
 
         val access = PolicyAccessDecision.from(policy)
         val needsKiosk = access.requiresManagedHome(policy?.kioskDesired == true)
-        // Keep reporting the refusals. Only these denied system surfaces can rely on
-        // verified managed kiosk containment instead, including starts into an existing task.
-        val fallbackPackages = mutableSetOf<String>()
-        for (result in rejected) {
+        if (needsKiosk) kioskConfigurationFailure(context, policy!!)?.let { return it }
+        return try {
+            setupControlFailure(lastControlResults(), access, needsKiosk, observedLockTaskMode(context),
+                dpm::isLockTaskPermitted)
+        } catch (_: RuntimeException) {
+            "lock_task_state_unreadable"
+        }
+    }
+
+    internal fun setupControlFailure(
+        results: List<EnforcementControlResult>, access: PolicyAccessDecision, needsKiosk: Boolean,
+        observedMode: String, permitted: (String) -> Boolean,
+    ): String? {
+        for (result in results) {
+            if (result.outcome in setOf("applied", "unchanged", "not_applicable")) continue
             val pkg = result.desired.substringBefore('=')
             if (needsKiosk && result.outcome == "refused" &&
                 result.control in setOf("package_suspension", "package_hidden") &&
-                pkg in setOf("com.android.settings", "com.google.android.apps.work.clouddpc") &&
-                result.desired == "$pkg=true" && !access.allows(pkg)
-            ) fallbackPackages += pkg else return "${result.control}:${result.outcome}"
+                pkg in setOf(PLAY_STORE_PACKAGE, SETTINGS_PACKAGE, "com.google.android.apps.work.clouddpc") &&
+                result.desired == "$pkg=true" && !access.allows(pkg) && !permitted(pkg)
+            ) continue
+            return "${result.control}:${result.outcome}"
         }
-        if (!needsKiosk) {
-            return null
-        }
+        return if (needsKiosk && observedMode != "locked") "managed_kiosk_pending" else null
+    }
+
+    internal fun canPinProtectedHome(context: Context): Boolean {
+        if (!androidSetupComplete(context) || launcherUpdateAuthority(context) == null ||
+            OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return false
+        val policy = cachedPolicy() ?: return false
+        return PolicyAccessDecision.from(policy).requiresManagedHome(policy.kioskDesired) &&
+            kioskConfigurationFailure(context, policy) == null
+    }
+
+    private fun kioskConfigurationFailure(context: Context, policy: PolicyResponse): String? {
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
         return try {
             val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
+            val allowed = PolicyAccessDecision.from(policy).allowedPackages
+            val locked = LauncherPreferences.mdm().lockReason() != LockReason.NONE
+            val expectedPackages = if (locked) lockedLockTaskPackages(context, allowed) else allowed + context.packageName
             val permitted = dpm.getLockTaskPackages(admin).toSet()
-            if (context.packageName !in permitted || permitted != lastDesiredLockTaskPackages().toSet() ||
-                fallbackPackages.any { dpm.isLockTaskPermitted(it) }) {
+            if (!dpm.isDeviceOwnerApp(context.packageName) || permitted != expectedPackages ||
+                !dpm.isLockTaskPermitted(context.packageName)) {
                 "lock_task_packages_unverified"
             } else {
-                val expectedFeatures = if (LauncherPreferences.mdm().lockReason() != LockReason.NONE) {
+                val expectedFeatures = if (locked) {
                     LOCKED_LOCK_TASK_FEATURES
                 } else {
-                    policy!!.lockTaskFeatures.toInt()
+                    policy.lockTaskFeatures.toInt()
                 } or DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK
                 if (dpm.getLockTaskFeatures(admin) != expectedFeatures) {
                     "lock_task_features_unverified"
-                } else if (observedLockTaskMode(context) != "locked") {
-                    "managed_kiosk_pending"
                 } else {
                     null
                 }
