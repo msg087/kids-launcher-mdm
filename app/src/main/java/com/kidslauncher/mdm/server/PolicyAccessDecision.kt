@@ -14,8 +14,10 @@ internal data class PolicyAccessDecision(
     val protectedSetup: Boolean,
     val unrestricted: Boolean,
     val allowedPackages: Set<String>,
+    val parentMaintenance: Boolean = false,
 ) {
-    fun allows(packageName: String): Boolean = unrestricted || packageName in allowedPackages
+    fun allows(packageName: String): Boolean =
+        (parentMaintenance || packageName != SETTINGS_PACKAGE) && (unrestricted || packageName in allowedPackages)
 
     fun requiresManagedHome(kioskDesired: Boolean) = kioskDesired && !unrestricted && !protectedSetup
 
@@ -36,12 +38,12 @@ internal data class PolicyAccessDecision(
             if (policy.appAccessMode == null) return PolicyAccessDecision(
                 protectedSetup = false,
                 unrestricted = policy.allowlist.isNullOrEmpty(),
-                allowedPackages = policy.allowlist.orEmpty().toSet(),
+                allowedPackages = policy.allowlist.orEmpty().toSet() - SETTINGS_PACKAGE,
             )
             return PolicyAccessDecision(
                 protectedSetup = false,
                 unrestricted = policy.appAccessMode == POLICY_ACCESS_UNRESTRICTED,
-                allowedPackages = policy.allowlist.orEmpty().toSet(),
+                allowedPackages = policy.allowlist.orEmpty().toSet() - SETTINGS_PACKAGE,
             )
         }
     }

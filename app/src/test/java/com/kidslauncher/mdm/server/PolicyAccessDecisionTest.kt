@@ -6,6 +6,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PolicyAccessDecisionTest {
+    @Test fun `system settings is never a child app even in a legacy saved allowlist`() {
+        for (mode in listOf(null, POLICY_ACCESS_ALLOWLIST, POLICY_ACCESS_UNRESTRICTED)) {
+            val access = PolicyAccessDecision.from(PolicyResponse(appAccessMode = mode, allowlist = listOf(SETTINGS_PACKAGE)))
+            assertFalse(access.allows(SETTINGS_PACKAGE))
+            assertFalse(SETTINGS_PACKAGE in access.allowedPackages)
+        }
+        assertTrue(PolicyAccessDecision(false, true, emptySet(), parentMaintenance = true).allows(SETTINGS_PACKAGE))
+    }
     @Test fun `empty active policy still requires managed Home while protected setup and legacy unrestricted do not`() {
         val minimal = PolicyResponse(policyState = "active", appAccessMode = POLICY_ACCESS_ALLOWLIST, allowlist = emptyList())
         val access = PolicyAccessDecision.from(minimal)

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="112dp"
+    android:background="?attr/selectableItemBackground"
+    android:gravity="top|center_horizontal"
+    android:padding="6dp"
+    android:drawablePadding="6dp"
+    android:maxLines="2"
+    android:ellipsize="end"
+    android:textColor="@android:color/white"
+    android:shadowColor="#CC000000"
+    android:shadowRadius="3"
+    android:shadowDy="1"
+    android:textSize="14sp" />

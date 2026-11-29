@@ -137,7 +137,7 @@ private fun ownHomeIsDirectBootAware(context: Context): Boolean = try {
 private const val PLAY_STORE_PACKAGE = "com.android.vending"
 
 /** Hard backstop for [homeProviderPackages] - hosts AOSP's `FallbackHome`. */
-private const val SETTINGS_PACKAGE = "com.android.settings"
+internal const val SETTINGS_PACKAGE = "com.android.settings"
 
 /**
  * Every package (other than this one) that provides a HOME activity - must never be hidden or
@@ -335,14 +335,14 @@ object AppEnforcer {
 
         restoreBootExemptPackages(dpm, admin, context)
 
-        restoreAllowedSystemApps(dpm, admin, context, policy?.allowlist)
+        restoreAllowedSystemApps(dpm, admin, context, policy?.allowlist?.filterNot { it == SETTINGS_PACKAGE })
 
         // Allowlist (hide + suspend) and app groups (suspend only) - see applyPackageStates.
         AppGroups.enforce(context, effectivePolicy)
 
         applyKioskState(context, dpm, admin, effectivePolicy)
 
-        clearRadioRestrictions(dpm, admin)
+        applyRadioRestrictions(dpm, admin, childMode = !overrideActive)
 
         // Same "fully open" treatment as everything else while an override is active - confirmed
         // live this needs to include the VPN filter too: the whole point of the offline-override PIN
@@ -392,7 +392,7 @@ object AppEnforcer {
         val access = if (effectivePolicy == null &&
             (OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused())
         ) {
-            PolicyAccessDecision(protectedSetup = false, unrestricted = true, allowedPackages = emptySet())
+            PolicyAccessDecision(protectedSetup = false, unrestricted = true, allowedPackages = emptySet(), parentMaintenance = true)
         } else {
             PolicyAccessDecision.from(effectivePolicy)
         }
@@ -603,7 +603,8 @@ object AppEnforcer {
 
     private fun kioskFeatures(context: Context, policy: PolicyResponse?, locked: Boolean, packages: Set<String>): Int {
         val requested = if (locked) LOCKED_LOCK_TASK_FEATURES else policy?.lockTaskFeatures?.toInt() ?: 0
-        val features = requested or DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK
+        val features = (requested and DevicePolicyManager.LOCK_TASK_FEATURE_NOTIFICATIONS.inv()) or
+            DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK
         if (features and DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW == 0) return features
         // Some tablets implement Recents inside the stock launcher. Offering it while its
         // activity is forbidden produces Android's "System Launcher is not available" dialog.
@@ -657,19 +658,13 @@ object AppEnforcer {
         return false
     }
 
-    /**
-     * WiFi/Bluetooth restriction *levels* (open/restricted/disabled, independent of the always-on
-     * kiosk allowlist) were retired as an admin-configurable policy - confirmed in practice not
-     * worth the UI complexity. This unconditionally clears the four restrictions that feature used
-     * to set, every `apply()` cycle same as before, rather than just deleting the code outright -
-     * a device that already had "restricted" or "disabled" saved from before this change needs
-     * those actively lifted, not just abandoned in whatever state they were last left in.
-     */
-    private fun clearRadioRestrictions(dpm: DevicePolicyManager, admin: ComponentName) {
-        setRestriction(dpm, admin, UserManager.DISALLOW_CHANGE_WIFI_STATE, false)
-        setRestriction(dpm, admin, UserManager.DISALLOW_ADD_WIFI_CONFIG, false)
+    private fun applyRadioRestrictions(dpm: DevicePolicyManager, admin: ComponentName, childMode: Boolean) {
+        setRestriction(dpm, admin, UserManager.DISALLOW_CONFIG_WIFI, childMode)
+        setRestriction(dpm, admin, UserManager.DISALLOW_CHANGE_WIFI_STATE, childMode)
+        setRestriction(dpm, admin, UserManager.DISALLOW_ADD_WIFI_CONFIG, childMode)
+        setRestriction(dpm, admin, UserManager.DISALLOW_AIRPLANE_MODE, childMode)
         setRestriction(dpm, admin, UserManager.DISALLOW_BLUETOOTH, false)
-        setRestriction(dpm, admin, UserManager.DISALLOW_CONFIG_BLUETOOTH, false)
+        setRestriction(dpm, admin, UserManager.DISALLOW_CONFIG_BLUETOOTH, childMode)
     }
 
     /**

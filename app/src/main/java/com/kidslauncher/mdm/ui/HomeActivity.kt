@@ -13,16 +13,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.GestureDetector
-import android.view.MotionEvent
 import android.view.View
 import android.widget.TextView
 import android.view.Gravity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
 import com.kidslauncher.mdm.Application
 import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.databinding.ActivityHomeBinding
@@ -47,21 +43,15 @@ import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.requestNotificationPermission
 import com.kidslauncher.mdm.setDefaultHomeScreen
 import com.kidslauncher.mdm.ui.minimalist.MinimalistHomeAdapter
-import com.kidslauncher.mdm.ui.quickcontrols.QuickControlsActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 
-private const val SWIPE_UP_MIN_DISTANCE = 100
-private const val SWIPE_UP_MIN_VELOCITY = 100
-private const val SWIPE_LEFT_MIN_DISTANCE = 100
-private const val SWIPE_LEFT_MIN_VELOCITY = 100
 private const val LOCK_REASON_REFRESH_INTERVAL_MS = 60_000L
 
 /**
  * [HomeActivity] is the actual application launcher.
- * It shows a fixed list of chosen apps; swiping up opens the full app drawer.
+ * It shows a reorderable app grid, with the drawer and catalog available in the dock.
  *
  * Direct-boot-aware (the only such component in this app), so it - not the Settings app's
  * FallbackHome - is what Android starts as HOME before the first unlock after a reboot. In that
@@ -79,7 +69,6 @@ class HomeActivity : UIObjectActivity() {
 
     private lateinit var binding: ActivityHomeBinding
     private lateinit var minimalistAdapter: MinimalistHomeAdapter
-    private lateinit var gestureDetector: GestureDetector
 
     private var sharedPreferencesListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, prefKey ->
@@ -144,8 +133,60 @@ class HomeActivity : UIObjectActivity() {
         setContentView(binding.root)
 
         minimalistAdapter = MinimalistHomeAdapter(this) { childUsePermitted }
-        binding.homeMinimalistList.layoutManager = LinearLayoutManager(this)
+        val layout = androidx.recyclerview.widget.GridLayoutManager(this, 4)
+        binding.homeMinimalistList.layoutManager = layout
+        binding.homeMinimalistList.addOnLayoutChangeListener { grid, _, _, _, _, _, _, _, _ ->
+            val columns = (grid.width / (96 * resources.displayMetrics.density)).toInt().coerceAtLeast(1)
+            if (layout.spanCount != columns) layout.spanCount = columns
+        }
         binding.homeMinimalistList.adapter = minimalistAdapter
+        minimalistAdapter.enableDrag(binding.homeMinimalistList)
+        val appearance = getSharedPreferences("home_appearance", MODE_PRIVATE)
+        fun showWallpaper(choice: Int) {
+            val colors = when (choice) {
+                1 -> intArrayOf(0xff25475e.toInt(), 0xff142438.toInt())
+                2 -> intArrayOf(0xff406551.toInt(), 0xff182e29.toInt())
+                3 -> intArrayOf(0xff805478.toInt(), 0xff33233e.toInt())
+                else -> null
+            }
+            binding.homeMinimalistContainer.background = colors?.let {
+                android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR, it)
+            }
+        }
+        showWallpaper(appearance.getInt("wallpaper", 0))
+        fun showTheme(choice: Int) {
+            val light = choice == 1
+            binding.homeDock.setBackgroundColor(if (light) 0xfff2f1f5.toInt() else 0xff25242a.toInt())
+            for (index in 0 until binding.homeDock.childCount) {
+                (binding.homeDock.getChildAt(index) as TextView).setTextColor(
+                    if (light) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                )
+            }
+        }
+        showTheme(appearance.getInt("theme", 0))
+        fun chooseWallpaper() {
+            android.app.AlertDialog.Builder(this).setTitle(R.string.home_wallpaper)
+                .setSingleChoiceItems(R.array.home_wallpapers, appearance.getInt("wallpaper", 0)) { dialog, choice ->
+                    appearance.edit().putInt("wallpaper", choice).apply()
+                    showWallpaper(choice)
+                    dialog.dismiss()
+                }.show()
+        }
+        binding.homePersonalize.setOnClickListener {
+            if (!childUsePermitted) return@setOnClickListener
+            android.app.AlertDialog.Builder(this).setTitle(R.string.home_appearance)
+                .setItems(arrayOf(getString(R.string.home_wallpaper), getString(R.string.home_dock_theme))) { _, selected ->
+                    if (selected == 0) chooseWallpaper() else {
+                        android.app.AlertDialog.Builder(this).setTitle(R.string.home_dock_theme)
+                            .setSingleChoiceItems(R.array.home_themes, appearance.getInt("theme", 0)) { dialog, theme ->
+                                appearance.edit().putInt("theme", theme).apply()
+                                showTheme(theme)
+                                dialog.dismiss()
+                            }.show()
+                    }
+                }.show()
+        }
+        binding.homeAllApps.setOnClickListener { if (childUsePermitted) openAppsList(this) }
         binding.homeFindApps.setOnClickListener {
             if (childUsePermitted) openDiscoverApps(this@HomeActivity)
         }
@@ -157,61 +198,6 @@ class HomeActivity : UIObjectActivity() {
         binding.homeSetupPanel.visibility = View.VISIBLE
         binding.homeFindApps.isVisible = false
         binding.homeSetupAction.setOnClickListener { retryReadinessIfAllowed() }
-
-        gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onFling(
-                e1: MotionEvent?,
-                e2: MotionEvent,
-                velocityX: Float,
-                velocityY: Float
-            ): Boolean {
-                if (e1 == null) return false
-                val diffY = e2.y - e1.y
-                val diffX = e2.x - e1.x
-                if (abs(diffY) > abs(diffX) &&
-                    -diffY > SWIPE_UP_MIN_DISTANCE &&
-                    abs(velocityY) > SWIPE_UP_MIN_VELOCITY
-                ) {
-                    if (!childUsePermitted) return true
-                    openAppsList(this@HomeActivity, excludePinned = true)
-                    return true
-                }
-                // The kid-facing replacement for Android's Quick Settings shade - see
-                // QuickControlsActivity's doc comment for why this screen exists at all instead
-                // of just using the real one.
-                if (abs(diffX) > abs(diffY) &&
-                    -diffX > SWIPE_LEFT_MIN_DISTANCE &&
-                    abs(velocityX) > SWIPE_LEFT_MIN_VELOCITY
-                ) {
-                    if (!childUsePermitted) return true
-                    startActivity(Intent(this@HomeActivity, QuickControlsActivity::class.java))
-                    return true
-                }
-                return false
-            }
-        })
-
-        // The Activity-level onTouchEvent() below only ever sees touches nobody else claimed -
-        // it's a last resort, called only if the whole view hierarchy declines an event. The
-        // minimalist list's row items are match_parent-width and clickable, so a swipe starting
-        // on top of one (as opposed to the blank space above/below the short, wrap_content-height
-        // list - see activity_home.xml) gets consumed entirely by that row's own click handling
-        // and never reaches onTouchEvent() at all. RecyclerView.OnItemTouchListener is the
-        // official hook for exactly this: it's invoked for every event that flows through the
-        // RecyclerView, before it's dispatched to a child row. Always returning false here means
-        // it's purely observing (not stealing the gesture from clicks/scrolling) - a real drag
-        // already exceeds the framework's own touch-slop threshold, which independently cancels a
-        // pending click on the row without any help from this listener.
-        binding.homeMinimalistList.addOnItemTouchListener(object : RecyclerView.OnItemTouchListener {
-            override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
-                gestureDetector.onTouchEvent(e)
-                return false
-            }
-
-            override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) {}
-
-            override fun onRequestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {}
-        })
     }
 
     /**
@@ -236,12 +222,6 @@ class HomeActivity : UIObjectActivity() {
         unlockReceiver = null
         (application as Application).initAfterUnlock()
         recreate()
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (bootLocked) return true
-        gestureDetector.onTouchEvent(event)
-        return true
     }
 
     override fun onStart() {

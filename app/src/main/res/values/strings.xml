@@ -212,6 +212,19 @@
 
     <string name="settings">Settings</string>
     <string name="home_parent_settings">Parent settings</string>
+    <string name="home_wallpaper">Wallpaper</string>
+    <string name="home_appearance">Appearance</string>
+    <string name="home_dock_theme">Dock theme</string>
+    <string-array name="home_themes">
+        <item>Dark</item>
+        <item>Light</item>
+    </string-array>
+    <string-array name="home_wallpapers">
+        <item>System wallpaper</item>
+        <item>Ocean</item>
+        <item>Forest</item>
+        <item>Dusk</item>
+    </string-array>
     <string name="parent_settings_kiosk_hint">Android Settings is blocked in child mode. To use it for maintenance, turn on “Pause all restrictions” here, then tap the system settings button again. Turn the pause off before returning the tablet to your child.</string>
     <string name="snackbar_app_hidden">App hidden. You can make it visible again in settings.</string>
     <string name="toast_minimalist_limit_reached">You can only add up to 10 apps to the home screen.</string>

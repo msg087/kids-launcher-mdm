@@ -144,19 +144,6 @@
             android:name=".ui.LockActivity"
             android:excludeFromRecents="true"
             android:exported="false" />
-        <activity
-            android:name=".ui.quickcontrols.QuickControlsActivity"
-            android:configChanges="orientation|screenSize"
-            android:exported="false" />
-        <activity
-            android:name=".ui.quickcontrols.WifiNetworksActivity"
-            android:configChanges="orientation|screenSize"
-            android:exported="false"
-            android:windowSoftInputMode="adjustResize" />
-        <activity
-            android:name=".ui.quickcontrols.BluetoothDevicesActivity"
-            android:configChanges="orientation|screenSize"
-            android:exported="false" />
 
         <receiver
             android:name=".server.MdmDeviceAdminReceiver"
