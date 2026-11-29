@@ -32,6 +32,10 @@ private val lockedCheckMutex = Mutex()
  *   having to ask.
  */
 suspend fun performLockedCheck(context: Context, reportLocation: Boolean) = lockedCheckMutex.withLock {
+    // Native provisioning can start the device-owner process before the Android wizard has
+    // completed. This path can ring/lock and request a fresh location, so it must obey the same
+    // setup gate as the normal sync path.
+    if (!androidSetupComplete(context)) return@withLock
     val credentials = BootState.credentials(context) ?: return@withLock
     if (BootState.usesPrivateTransport(credentials)) {
         TsnetClient.connectFromPreferences(context)

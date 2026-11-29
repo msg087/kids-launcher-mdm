@@ -24,6 +24,13 @@ class LockedBootReceiver : BroadcastReceiver() {
         if (intent.action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
             intent.action != Intent.ACTION_BOOT_COMPLETED
         ) return
+        // Do not put an FGS notification, command channel, or pre-unlock remote actions over the
+        // native provisioning wizard. Its persisted post-setup reconciliation starts normal
+        // management once USER_SETUP_COMPLETE is set.
+        if (!androidSetupComplete(context)) {
+            Log.i(LOG_TAG, "Android setup is still active - deferring command listener")
+            return
+        }
         val credentials = BootState.credentials(context)
         if (credentials == null ||
             (BootState.usesPrivateTransport(credentials) && !TsnetClient.hasSavedIdentity(context))

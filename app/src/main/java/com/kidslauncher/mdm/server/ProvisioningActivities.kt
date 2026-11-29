@@ -58,9 +58,9 @@ class ProvisioningModeActivity : Activity() {
 
 /**
  * `ADMIN_POLICY_COMPLIANCE` handler - the setup wizard launches this once Device Owner has been
- * granted, and won't finish provisioning until it returns [RESULT_OK]. Android setup success is
- * deliberately withheld until enrollment, a first policy, and mandatory local application have
- * been observed. Keep the wizard handoff visible while the parent fixes a retryable failure.
+ * granted, and won't finish provisioning until it returns [RESULT_OK]. This is only Android's
+ * durable handoff boundary: it must not wait for enrollment, policy fetches, or initial sync.
+ * Child use remains independently gated on a verified READY setup state.
  */
 class ProvisioningComplianceActivity : Activity() {
     private lateinit var message: TextView
@@ -95,26 +95,29 @@ class ProvisioningComplianceActivity : Activity() {
     private fun checkCompliance(extras: PersistableBundle?) {
         message.setText(R.string.compliance_checking)
         retry.visibility = View.GONE
-        applyNativeProvisioningExtrasOnce(this, extras) {
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                val readiness = setupReadiness(this)
-                if (readiness.childUsePermitted) {
-                    setResult(RESULT_OK)
-                    finish()
-                } else {
-                    message.text = when (readiness.failedControl) {
-                        "server_setup_required" -> getString(R.string.compliance_parent_policy)
-                        null -> getString(R.string.home_setup_retry_detail)
-                        else -> getString(R.string.home_setup_control_failed, readiness.failedControl)
-                    }
-                    retry.visibility = View.VISIBLE
-                    if (readiness.nextAction == SetupAction.SCAN_NEW_QR) {
-                        retry.setText(R.string.compliance_back)
-                        retry.setOnClickListener { setResult(RESULT_CANCELED); finish() }
-                    }
-                }
-            }
+        // Persist a valid callback bundle before acknowledging setup. A duplicate READY callback
+        // may not include it, so the durable handoff is checked after this best-effort update.
+        rememberProvisioningExtras(applicationContext, extras)
+        val hasHandoff = hasDurableSetupHandoff(applicationContext)
+        val owner = getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(packageName)
+        if (owner && hasHandoff && schedulePostSetupReconciliation(applicationContext)) {
+            SetupDiagnostics.record(this, "Android compliance acknowledged durable setup handoff")
+            setResult(RESULT_OK)
+            finish()
+            return
         }
+
+        val reason = when {
+            !owner -> "Android has not granted Device Owner. Return to Android setup."
+            !hasHandoff ->
+            "No valid setup handoff was saved. Scan the provisioning QR code again."
+            else ->
+                "Could not schedule setup completion. Return to Android setup and try again."
+        }
+        SetupDiagnostics.record(this, "Android compliance refused: $reason")
+        message.text = reason
+        retry.visibility = View.VISIBLE
+        retry.setText(R.string.compliance_back)
+        retry.setOnClickListener { setResult(RESULT_CANCELED); finish() }
     }
 }

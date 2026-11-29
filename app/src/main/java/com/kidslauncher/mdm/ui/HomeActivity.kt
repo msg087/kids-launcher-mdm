@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.database.ContentObserver
+import android.provider.Settings
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -30,7 +32,8 @@ import com.kidslauncher.mdm.server.TsnetClient
 import com.kidslauncher.mdm.server.reevaluateLockReasonFromCache
 import com.kidslauncher.mdm.openAppsList
 import com.kidslauncher.mdm.openDiscoverApps
-import com.kidslauncher.mdm.server.applyNativeProvisioningExtrasOnce
+import com.kidslauncher.mdm.server.androidSetupComplete
+import com.kidslauncher.mdm.server.USER_SETUP_COMPLETE_SETTING
 import com.kidslauncher.mdm.server.enrollmentListenerDeferred
 import com.kidslauncher.mdm.server.reconcileProvisioning
 import com.kidslauncher.mdm.server.SetupAction
@@ -70,6 +73,7 @@ class HomeActivity : UIObjectActivity() {
     private var unlockReceiver: BroadcastReceiver? = null
     @Volatile private var childUsePermitted = false
     private var readinessGeneration = 0L
+    private var homeResumed = false
 
     private lateinit var binding: ActivityHomeBinding
     private lateinit var minimalistAdapter: MinimalistHomeAdapter
@@ -92,13 +96,19 @@ class HomeActivity : UIObjectActivity() {
         }
 
     private val refreshHandler = Handler(Looper.getMainLooper())
+    private var observingWizard = false
+    private val wizardObserver = object : ContentObserver(refreshHandler) {
+        override fun onChange(selfChange: Boolean) {
+            if (observingWizard && androidSetupComplete(this@HomeActivity)) recreate()
+        }
+    }
 
     // Re-checks the schedule against the device's own clock every minute while the home screen is
     // visible, so a window closing while someone's just sitting idle on the home screen locks
     // promptly instead of waiting for the next ~15-minute background sync.
     private val refreshRunnable = object : Runnable {
         override fun run() {
-            reevaluateLockReasonFromCache(this@HomeActivity)
+            if (childUsePermitted) reevaluateLockReasonFromCache(this@HomeActivity)
             refreshHandler.postDelayed(this, LOCK_REASON_REFRESH_INTERVAL_MS)
         }
     }
@@ -230,13 +240,13 @@ class HomeActivity : UIObjectActivity() {
     override fun onStart() {
         super.onStart()
         if (bootLocked) return
-
-        // First launch: mark it done and try to set the default home screen
-        if (!LauncherPreferences.internal().started()) {
-            LauncherPreferences.internal().started(true)
-            LauncherPreferences.internal().startedTime(System.currentTimeMillis() / 1000L)
-            if (isManagedOwner()) setDefaultHomeScreen(this, checkDefault = true)
-            requestNotificationPermission(this)
+        if (!androidSetupComplete(this)) {
+            observingWizard = true
+            contentResolver.registerContentObserver(
+                Settings.Secure.getUriFor(USER_SETUP_COMPLETE_SETTING), false, wizardObserver,
+            )
+            wizardObserver.onChange(false)
+            return
         }
 
         LauncherPreferences.getSharedPreferences()
@@ -247,6 +257,14 @@ class HomeActivity : UIObjectActivity() {
     override fun onResume() {
         super.onResume()
         if (bootLocked) return
+        homeResumed = true
+        binding.homeMinimalistContainer.visibility = View.INVISIBLE
+        binding.homeSetupPanel.visibility = View.VISIBLE
+        binding.homeFindApps.isVisible = false
+        if (observingWizard || !androidSetupComplete(this)) {
+            binding.homeSetupMessage.setText(R.string.home_android_setup_pending)
+            return
+        }
         // Deliberately triggered here, not from Application.onCreate() - see TsnetClient's own
         // doc comment on the GrapheneOS hardened_malloc / native-crash risk this sidesteps by
         // waiting until the launcher has actually rendered instead of racing the very first UI
@@ -257,28 +275,15 @@ class HomeActivity : UIObjectActivity() {
         if (LauncherPreferences.mdm().enrolled()) {
             if (enrollmentListenerDeferred) startListenerAfterEnrollment(this)
             CoroutineScope(Dispatchers.IO).launch { TsnetClient.connectFromPreferences(this@HomeActivity) }
-            val setup = setupReadiness(this)
-            if (!setup.childUsePermitted && setup.failedControl != "missing_bootstrap") {
-                reconcileProvisioning(this)
-            }
-        } else {
-            applyNativeProvisioningExtrasOnce(this, null)
         }
-        refreshSetupReadiness()
-        // Fresh check against the clock every time the home screen comes to the foreground, not
-        // just on the 60-second timer - covers e.g. the device having been asleep since the last
-        // tick.
-        reevaluateLockReasonFromCache(this)
-        // Must run before the lock-screen check below: while the bedtime/screen-time block is
-        // showing is exactly when kiosk pinning should also be engaged, so the kid can't use
-        // recents/home/notification-shade to route around LockActivity.
-        reconcileKioskMode()
-        // Checked here (not just via the preference listener) so pressing Home while the lock
-        // screen is showing can't be used to bounce back into the drawer/home list underneath it.
-        if (redirectToLockScreenIfLocked()) return
-        if (childUsePermitted) {
-            minimalistAdapter.updateAppsList()
-        }
+        refreshSetupReadiness(reconcileIfPending = true)
+    }
+
+    override fun onPause() {
+        homeResumed = false
+        childUsePermitted = false
+        readinessGeneration++
+        super.onPause()
     }
 
     /**
@@ -287,7 +292,8 @@ class HomeActivity : UIObjectActivity() {
      * closed. A missing bootstrap is a recovery/setup state, not a reason to retry a network
      * operation or reveal ordinary Home.
      */
-    private fun refreshSetupReadiness() {
+    private fun refreshSetupReadiness(reconcileIfPending: Boolean = false) {
+        if (!homeResumed) return
         val generation = ++readinessGeneration
         CoroutineScope(Dispatchers.IO).launch {
             val readiness = setupReadiness(this@HomeActivity)
@@ -296,6 +302,11 @@ class HomeActivity : UIObjectActivity() {
                     return@runOnUiThread
                 }
                 renderSetupReadiness(readiness)
+                if (reconcileIfPending && !readiness.childUsePermitted && readiness.failedControl != "missing_bootstrap") {
+                    reconcileProvisioning(this@HomeActivity).invokeOnCompletion {
+                        runOnUiThread { if (generation == readinessGeneration) refreshSetupReadiness() }
+                    }
+                }
             }
         }
     }
@@ -309,7 +320,15 @@ class HomeActivity : UIObjectActivity() {
         binding.homeFindApps.isVisible = readiness.childUsePermitted
 
         if (readiness.childUsePermitted) {
+            reevaluateLockReasonFromCache(this)
+            reconcileKioskMode()
+            if (redirectToLockScreenIfLocked()) return
             minimalistAdapter.updateAppsList()
+            if (!LauncherPreferences.internal().started()) {
+                LauncherPreferences.internal().started(true)
+                LauncherPreferences.internal().startedTime(System.currentTimeMillis() / 1000L)
+                requestNotificationPermission(this)
+            }
             return
         }
 
@@ -335,8 +354,9 @@ class HomeActivity : UIObjectActivity() {
                 SetupPhase.READY -> R.string.home_setup_recovery
             },
         )
-        binding.homeSetupDetail.text = readiness.failedControl?.let {
-            getString(R.string.home_setup_control_failed, it)
+        binding.homeSetupDetail.text = readiness.failedControl?.let { failed ->
+            if (failed == "server_setup_required") getString(R.string.compliance_parent_policy)
+            else getString(R.string.home_setup_control_failed, failed)
         } ?: getString(
             when (readiness.nextAction) {
                 SetupAction.WAIT_FOR_DEVICE_OWNER -> R.string.home_setup_wait_for_owner_detail
@@ -368,6 +388,7 @@ class HomeActivity : UIObjectActivity() {
 
     /** @return true if currently locked (and [LockActivity] was launched). */
     private fun redirectToLockScreenIfLocked(): Boolean {
+        if (!childUsePermitted || !androidSetupComplete(this)) return false
         if (LauncherPreferences.mdm().lockReason() != LockReason.NONE) {
             LockActivity.start(this)
             return true
@@ -383,6 +404,7 @@ class HomeActivity : UIObjectActivity() {
      * the pinned state nor this check survives reboot/process death on their own.
      */
     private fun reconcileKioskMode() {
+        if (!childUsePermitted || !androidSetupComplete(this)) return
         val activityManager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
         val lockTaskState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             activityManager.lockTaskModeState
@@ -413,6 +435,12 @@ class HomeActivity : UIObjectActivity() {
     }
 
     override fun onStop() {
+        if (!bootLocked) LauncherPreferences.getSharedPreferences()
+            .unregisterOnSharedPreferenceChangeListener(sharedPreferencesListener)
+        if (observingWizard) {
+            contentResolver.unregisterContentObserver(wizardObserver)
+            observingWizard = false
+        }
         refreshHandler.removeCallbacks(refreshRunnable)
         super.onStop()
     }

@@ -33,8 +33,11 @@ import com.kidslauncher.mdm.preferences.LauncherPreferences
 class PackageReplacedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        if (!androidSetupComplete(context)) return
         if (!LauncherPreferences.mdm().enrolled()) return
         startListenerAfterEnrollment(context)
+        // An update can race native provisioning. Do not restore the managed VPN while the
+        // platform wizard owns the device; AppEnforcer restores it on the first post-setup sync.
         if (LauncherPreferences.mdm().vpnFilterEnabled()) {
             KidVpnService.start(context)
         }

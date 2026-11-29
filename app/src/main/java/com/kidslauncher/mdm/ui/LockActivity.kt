@@ -1,5 +1,8 @@
 package com.kidslauncher.mdm.ui
 
+import com.kidslauncher.mdm.server.androidSetupComplete
+import com.kidslauncher.mdm.server.setupReadiness
+
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
@@ -166,6 +169,10 @@ class LockActivity : UIObjectActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!canShowLockScreen(this)) {
+            finish()
+            return
+        }
         ensureLockTaskEngaged()
     }
 
@@ -191,7 +198,11 @@ class LockActivity : UIObjectActivity() {
     }
 
     companion object {
+        private fun canShowLockScreen(context: Context) =
+            androidSetupComplete(context) && setupReadiness(context).childUsePermitted
+
         fun start(context: Context) {
+            if (!canShowLockScreen(context)) return
             val intent = Intent(context, LockActivity::class.java)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)

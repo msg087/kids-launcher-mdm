@@ -194,6 +194,12 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+        <!-- Durable continuation for native provisioning. It is deliberately not direct-boot-aware:
+             reconciliation reads credential-encrypted setup state only after first unlock. -->
+        <service
+            android:name=".server.PostSetupReconciliationJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
 
         <!-- Not externally reachable - only ever triggered via the PendingIntent passed to
              PackageInstaller.Session.commit() in AppInstaller.kt, for every tracked app's

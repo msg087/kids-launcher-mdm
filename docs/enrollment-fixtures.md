@@ -1,5 +1,11 @@
 # Fresh enrollment protocol
 
+Android's native compliance activity acknowledges the Device Owner and a persisted setup
+handoff, not a successful HTTP enrollment. A persisted Android job continues that handoff
+after first unlock and `user_setup_complete`. Policy enforcement must not replace HOME or
+hide the wizard's dependencies during this transition. The launcher's own child-facing
+routes remain closed until it has verified the initial policy and mandatory controls.
+
 The Android adapter sends this idempotent request. `recovery_proof` is a persistent,
 random 32-byte lowercase hexadecimal value for one setup operation; it is never logged.
 
@@ -41,5 +47,6 @@ the bearer.
 
 After verified readiness, durable setup retains only canonical origin, device id, generation, and
 the bearer fingerprint. It removes the enrollment code, recovery proof, private-transport key,
-and duplicate bearer. A new valid QR/bootstrap handoff atomically resets this authority before a
-new enrollment starts, so readback is `null` until that operation reaches `READY` again.
+and duplicate bearer. Android may deliver a provisioning callback more than once. A verified
+completed handoff must survive those callbacks and subsequent restarts without trying to redeem
+an empty enrollment code or applying the grant's expiry to the already enrolled device.

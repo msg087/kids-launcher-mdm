@@ -76,6 +76,7 @@ private data class DeferredMdmWork(
  * the truth about whether it worked.
  */
 suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
+    if (!androidSetupComplete(context)) return false
     val mdm = LauncherPreferences.mdm()
     val serverUrl = mdm.serverUrl()
     val deviceToken = mdm.deviceToken()
@@ -121,7 +122,11 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
         // the server clears an entry once a status report confirms the package is gone, so acting
         // on a stale cached list while offline would just be redundant, not actively harmful, but
         // there's no reason to.
-        freshPolicy.packagesToUninstall.forEach { AppInstaller.uninstallSilently(context, it) }
+        // Do not change the package set while Android's own setup flow is still active. The
+        // server retains these entries until a later, post-wizard sync confirms convergence.
+        if (androidSetupComplete(context)) {
+            freshPolicy.packagesToUninstall.forEach { AppInstaller.uninstallSilently(context, it) }
+        }
     }
     val policy = freshPolicy ?: cachedPolicy()
 
@@ -175,7 +180,14 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
                 appVersion = BuildConfig.VERSION_NAME,
                 appVersionCode = BuildConfig.VERSION_CODE,
                 offlineOverrideUsed = mdm.offlineOverrideUsedPendingReport(),
-                location = currentLocationReport(context, dpm, admin, forceFreshLocation),
+                // A status heartbeat is still useful to the coordinator during setup, but a
+                // location read can turn on Android's visible privacy indicator. Keep the wizard
+                // free of management side effects; normal reporting resumes after it completes.
+                location = if (androidSetupComplete(context)) {
+                    currentLocationReport(context, dpm, admin, forceFreshLocation)
+                } else {
+                    null
+                },
                 usageAccessGranted = AppGroups.hasUsageAccess(context),
                 usageAccessState = if (AppGroups.hasUsageAccess(context)) "available" else "unavailable",
                 usageAccounting = "usage_events_foreground_best_effort",
@@ -261,6 +273,9 @@ private fun requestDeferredMdmWork(
 }
 
 private suspend fun performDeferredMdmWork(context: Context, work: DeferredMdmWork) {
+    // This lane installs tracked apps. A worker queued just before (or during) native
+    // provisioning must not outlive the setup gate and mutate the device under the wizard.
+    if (!androidSetupComplete(context)) return
     // A queued wake is inert after re-enrollment, even when the server origin did not change.
     if (currentInstallAuthorityIdentity(context, work.authority.canonicalServer) != work.authority) return
     // Parent evidence is latency-sensitive and must not sit behind APK transfers.
@@ -327,7 +342,11 @@ internal suspend fun dispatchPendingCommand(
     admin: ComponentName,
     pending: PendingCommand?,
 ) {
-    if (pending == null || !dpm.isDeviceOwnerApp(context.packageName)) return
+    // Commands can lock/ring the device. Do not let a freshly provisioned Device Owner interrupt
+    // Android's compliance/setup wizard; the still-pending command is reconsidered next sync.
+    if (pending == null || !androidSetupComplete(context) ||
+        !dpm.isDeviceOwnerApp(context.packageName)
+    ) return
     val credentials = BootState.credentials(context) ?: return
     val server = CommandLedger.canonicalServer(credentials.serverUrl) ?: return
     val generation = credentials.enrollmentGeneration

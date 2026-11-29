@@ -282,6 +282,11 @@ object AppEnforcer {
 
     fun apply(context: Context, policy: PolicyResponse?): List<com.kidslauncher.mdm.server.dto.PermissionResult> {
         beginControlResults()
+        // Device-owner provisioning grants policy authority before the platform setup wizard has
+        // yielded HOME. Do not replace the wizard's HOME, hide/suspend any of its dependencies, or
+        // pin/restrict the device in that interval. The next normal sync after setup completes
+        // reapplies the accepted cached/fresh policy in full.
+        if (!androidSetupComplete(context)) return emptyList()
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (!dpm.isDeviceOwnerApp(context.packageName)) {
             return PermissionPolicyEnforcer.apply(context, policy?.permissionPolicy)
@@ -351,6 +356,7 @@ object AppEnforcer {
      * only touches a package whose state actually differs.
      */
     internal fun applyPackageStates(context: Context, effectivePolicy: PolicyResponse?, groupBlocked: Set<String>) {
+        if (!androidSetupComplete(context)) return
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (!dpm.isDeviceOwnerApp(context.packageName)) return
         val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
@@ -452,6 +458,7 @@ object AppEnforcer {
      * next full sync. Same override handling as [apply].
      */
     fun applyLockTaskState(context: Context, policy: PolicyResponse?) {
+        if (!androidSetupComplete(context)) return
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (!dpm.isDeviceOwnerApp(context.packageName)) return
         val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
@@ -839,6 +846,10 @@ object AppEnforcer {
      * single install event.
      */
     fun enforceOnNewPackage(context: Context, packageName: String) {
+        // LauncherApps callbacks can arrive while managed provisioning is still presenting its
+        // wizard. Treat them exactly like the regular enforcement pass: a package install must not
+        // make the wizard disappear underneath itself.
+        if (!androidSetupComplete(context)) return
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (!dpm.isDeviceOwnerApp(context.packageName)) return
         if (packageName == context.packageName) return

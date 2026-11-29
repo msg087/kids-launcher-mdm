@@ -39,9 +39,16 @@ class MdmDeviceAdminReceiver : DeviceAdminReceiver() {
             PersistableBundle::class.java,
         )
 
-        // A receiver records the durable requested transition and returns. Long network work is
-        // resumed by the runtime reconciliation entry point, rather than extending this broadcast
-        // with goAsync() beyond Android's bounded receiver lifetime.
-        applyNativeProvisioningExtrasOnce(context, bundle)
+        // Persist first: Android can redeliver this callback without its extras, and the setup
+        // wizard may kill this process immediately after we return RESULT_OK. A receiver must not
+        // begin enrollment/network work itself; the persisted job is the one durable continuation.
+        rememberProvisioningExtras(context.applicationContext, bundle)
+        if (hasDurableSetupHandoff(context.applicationContext) &&
+            schedulePostSetupReconciliation(context.applicationContext)
+        ) {
+            SetupDiagnostics.record(context, "Android scheduled durable setup handoff")
+        } else {
+            SetupDiagnostics.record(context, "Android could not schedule durable setup handoff")
+        }
     }
 }

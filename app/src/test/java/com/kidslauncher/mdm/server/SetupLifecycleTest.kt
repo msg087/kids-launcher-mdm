@@ -22,6 +22,8 @@ class SetupLifecycleTest {
         assertFalse(enrolled.readiness().childUsePermitted)
         assertEquals(SetupAction.RETRY_NETWORK, enrolled.readiness().nextAction)
         val ready = SetupLifecycle.readyAfterMandatoryControls(enrolled, 9)
+        assertFalse(SetupLifecycle.expired(enrolled, 31 * 60_000L))
+        assertFalse(SetupLifecycle.expired(ready, 31 * 60_000L))
         assertTrue(ready.readiness().childUsePermitted)
         assertEquals("", ready.enrollmentCode)
         assertEquals("", ready.recoveryProof)
@@ -48,5 +50,37 @@ class SetupLifecycleTest {
             enrolled.deviceTokenFingerprint,
         )
         assertNotEquals(enrolled.deviceTokenFingerprint, SetupLifecycle.tokenFingerprint("bearer-B"))
+    }
+
+    @Test fun `verified ready requires owner credential origin and generation bindings`() {
+        val operation = SetupLifecycle.bootstrap("https://mdm.example.test", "abcdefgh", "", 1)!!
+        val ready = SetupLifecycle.readyAfterMandatoryControls(
+            SetupLifecycle.enrollmentAccepted(operation, 7, "bearer-A", "generation-A"), 9,
+        )
+        assertTrue(SetupLifecycle.hasVerifiedReadyAuthority(
+            ready, true, "https://mdm.example.test", "bearer-A", "generation-A",
+        ))
+        assertFalse(SetupLifecycle.hasVerifiedReadyAuthority(
+            ready, false, "https://mdm.example.test", "bearer-A", "generation-A",
+        ))
+        assertFalse(SetupLifecycle.hasVerifiedReadyAuthority(
+            ready, true, "https://other.example.test", "bearer-A", "generation-A",
+        ))
+        assertFalse(SetupLifecycle.hasVerifiedReadyAuthority(
+            ready, true, "https://mdm.example.test", "bearer-B", "generation-A",
+        ))
+        assertFalse(SetupLifecycle.hasVerifiedReadyAuthority(
+            ready, true, "https://mdm.example.test", "bearer-A", "generation-B",
+        ))
+    }
+
+    @Test fun `partial authority is not a durable handoff`() {
+        val operation = SetupLifecycle.bootstrap("https://mdm.example.test", "abcdefgh", "", 1)!!
+        assertFalse(SetupLifecycle.hasDurableHandoff(operation.copy(deviceId = 7)))
+        assertFalse(SetupLifecycle.hasDurableHandoff(operation.copy(serverUrl = "https://mdm.example.test/")))
+        val ready = SetupLifecycle.readyAfterMandatoryControls(
+            SetupLifecycle.enrollmentAccepted(operation, 7, "bearer-A", "generation-A"), 9,
+        )
+        assertFalse(SetupLifecycle.hasDurableHandoff(ready.copy(deviceTokenFingerprint = "corrupt")))
     }
 }

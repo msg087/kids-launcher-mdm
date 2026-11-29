@@ -24,6 +24,7 @@ import java.io.IOException
 
 private const val SETUP_FILE = "setup-operation.json"
 private val provisioningMutex = Mutex()
+private var activeReconciliation: Job? = null
 
 @Volatile
 var enrollmentListenerDeferred = false
@@ -108,11 +109,10 @@ fun setupReadiness(context: Context): SetupReadiness {
     val operation = SetupStore.read(context) ?: return SetupReadiness(
         SetupPhase.RECOVERY, SetupAction.SCAN_NEW_QR, false, failedControl = "missing_bootstrap",
     )
-    val owner = context.getSystemService(DevicePolicyManager::class.java)
-        .isDeviceOwnerApp(context.packageName)
-    return if (operation.phase == SetupPhase.READY && !owner) {
-        SetupLifecycle.failed(operation, "owner_not_verified").readiness()
-    } else operation.readiness()
+    if (operation.phase == SetupPhase.READY && !hasDurableSetupHandoff(context)) {
+        return SetupLifecycle.failed(operation, "ready_authority_invalid").readiness()
+    }
+    return operation.readiness()
 }
 
 /**
@@ -124,16 +124,15 @@ fun setupReadiness(context: Context): SetupReadiness {
  */
 fun currentSetupAuthority(context: Context): Pair<String, String>? {
     val operation = SetupStore.read(context) ?: return null
-    val generation = operation.enrollmentGeneration?.takeIf { it.isNotBlank() } ?: return null
-    val fingerprint = operation.deviceTokenFingerprint ?: return null
-    val token = LauncherPreferences.mdm().deviceToken()?.takeIf { it.isNotBlank() } ?: return null
+    val credentials = BootState.credentials(context) ?: return null
     val owner = context.getSystemService(DevicePolicyManager::class.java)
         .isDeviceOwnerApp(context.packageName)
-    if (operation.phase != SetupPhase.READY || operation.deviceId == null || !owner ||
-        SetupLifecycle.tokenFingerprint(token) != fingerprint
+    if (!SetupLifecycle.hasVerifiedReadyAuthority(
+            operation, owner, credentials.serverUrl, credentials.deviceToken,
+            credentials.enrollmentGeneration,
+        )
     ) return null
-    val origin = SetupLifecycle.canonicalHttpsOrigin(operation.serverUrl) ?: return null
-    return origin to generation
+    return operation.serverUrl to operation.enrollmentGeneration!!
 }
 
 /** Validates and atomically replaces a bootstrap handoff before any network request is allowed. */
@@ -146,7 +145,7 @@ fun rememberProvisioningExtras(context: Context, bundle: PersistableBundle?) {
         SetupDiagnostics.record(context, "invalid_bootstrap")
         return
     }
-    SetupStore.write(context, reuseIncompleteOperation(context, operation) ?: operation)
+    persistProvisioningOperation(context, operation, replaceCompletedAuthority = false)
 }
 
 /** In-app QR callers use this after parser validation. */
@@ -154,28 +153,73 @@ suspend fun applyProvisioningExtras(context: Context, extras: ProvisioningExtras
     val operation = SetupLifecycle.bootstrap(
         extras.serverUrl, extras.enrollmentCode, extras.tailscaleAuthKey, System.currentTimeMillis(),
     ) ?: return Result.failure(IllegalArgumentException("invalid setup handoff"))
-    SetupStore.write(context, reuseIncompleteOperation(context, operation) ?: operation)
-    return reconcileProvisioningNow(context.applicationContext)
+    return provisioningMutex.withLock {
+        persistProvisioningOperation(context, operation, replaceCompletedAuthority = true)
+        reconcileProvisioningLocked(context.applicationContext)
+    }
 }
 
-/** Duplicate callbacks retain their recovery proof; a fresh handoff replaces completed authority. */
-private fun reuseIncompleteOperation(context: Context, replacement: SetupOperation): SetupOperation? =
-    SetupStore.read(context)?.takeIf {
-        it.phase != SetupPhase.READY &&
-            it.serverUrl == replacement.serverUrl &&
-            it.enrollmentCode == replacement.enrollmentCode
-    }
+/** Native callback replays cannot replace READY; an explicit in-app scan may. */
+private fun persistProvisioningOperation(
+    context: Context,
+    replacement: SetupOperation,
+    replaceCompletedAuthority: Boolean,
+) = synchronized(SetupStore) {
+    val existing = SetupStore.read(context)
+    if (existing?.phase == SetupPhase.READY && !replaceCompletedAuthority) return@synchronized
+    if (existing?.serverUrl == replacement.serverUrl && existing.enrollmentCode == replacement.enrollmentCode) return@synchronized
+    SetupStore.write(context, replacement)
+}
+
+/**
+ * True only for a fully persisted, structurally valid handoff. READY additionally needs the
+ * current Device Owner plus matching origin, bearer and generation; missing/corrupt/orphaned
+ * state therefore fails closed.
+ */
+internal fun hasDurableSetupHandoff(context: Context): Boolean {
+    val operation = SetupStore.read(context) ?: return false
+    if (!SetupLifecycle.hasDurableHandoff(operation)) return false
+    if (operation.phase != SetupPhase.READY) return true
+    val credentials = BootState.credentials(context) ?: return false
+    val owner = context.getSystemService(DevicePolicyManager::class.java)
+        .isDeviceOwnerApp(context.packageName)
+    return SetupLifecycle.hasVerifiedReadyAuthority(
+        operation, owner, credentials.serverUrl, credentials.deviceToken,
+        credentials.enrollmentGeneration,
+    )
+}
 
 /** Candidate runtime entry point for prompt 06: invoke after boot/network restoration. */
-fun reconcileProvisioning(context: Context): Job =
-    CoroutineScope(Dispatchers.IO).launch { reconcileProvisioningNow(context.applicationContext) }
+@Synchronized
+fun reconcileProvisioning(context: Context): Job {
+    activeReconciliation?.takeIf { it.isActive }?.let { return it }
+    val app = context.applicationContext
+    return CoroutineScope(Dispatchers.IO).launch { reconcileProvisioningNow(app) }
+        .also { activeReconciliation = it }
+}
 
 private suspend fun reconcileProvisioningNow(context: Context): Result<Unit> =
     provisioningMutex.withLock { reconcileProvisioningLocked(context) }
 
 private suspend fun reconcileProvisioningLocked(context: Context): Result<Unit> {
+    if (!androidSetupComplete(context)) {
+        return Result.failure(IllegalStateException("Android setup is still running"))
+    }
     var operation = SetupStore.read(context)
         ?: return Result.failure(IllegalStateException("missing setup handoff"))
+    if (operation.phase == SetupPhase.READY) {
+        if (hasDurableSetupHandoff(context)) return Result.success(Unit)
+        operation = SetupLifecycle.failed(operation, "ready_authority_invalid")
+        SetupStore.write(context, operation)
+        SetupDiagnostics.record(context, "ready_authority_invalid")
+        return Result.failure(IllegalStateException("completed setup authority is invalid"))
+    }
+    if (!SetupLifecycle.hasDurableHandoff(operation)) {
+        operation = SetupLifecycle.failed(operation, "invalid_bootstrap")
+        SetupStore.write(context, operation)
+        SetupDiagnostics.record(context, "invalid_bootstrap")
+        return Result.failure(IllegalStateException("invalid setup handoff"))
+    }
     if (SetupLifecycle.expired(operation, System.currentTimeMillis()) && operation.deviceToken == null) {
         operation = SetupLifecycle.failed(operation, "bootstrap_expired")
         SetupStore.write(context, operation)
