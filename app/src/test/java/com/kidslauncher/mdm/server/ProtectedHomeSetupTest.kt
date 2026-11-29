@@ -6,6 +6,12 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ProtectedHomeSetupTest {
+    @Test fun restrictedLenovoRecentsIsNotOfferedAndOtherKioskFeaturesArePreserved() {
+        val managedApps = setOf("com.kidslauncher.mdm", "com.kidsmdm.browser")
+        assertEquals(119, AppEnforcer.featuresForRecentsProvider(127, "com.zui.launcher", managedApps))
+        assertEquals(127, AppEnforcer.featuresForRecentsProvider(127, "com.kidslauncher.mdm", managedApps))
+        assertEquals(127, AppEnforcer.featuresForRecentsProvider(127, null, managedApps))
+    }
     private val access = PolicyAccessDecision(false, false, emptySet())
     private val lenovoRefusals = listOf(
         "com.android.vending", "com.android.settings", "com.google.android.apps.work.clouddpc",

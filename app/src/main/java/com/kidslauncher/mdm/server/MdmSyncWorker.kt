@@ -53,6 +53,7 @@ private const val LOG_TAG = "MdmSyncWorker"
 // occasional redundant back-to-back sync when two triggers land close together, which is cheap
 // compared to a corrupted install.
 private val syncMutex = Mutex()
+private val installerMutex = Mutex()
 private val deferredWorkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 private val deferredWorkLock = Any()
 private var deferredWorkerRunning = false
@@ -520,7 +521,8 @@ private const val INSTALL_ATTEMPT_TIMEOUT_MS = 10 * 60 * 1000L
 // lastFailedTag short of the upstream release itself changing).
 private const val FAILED_RETRY_BACKOFF_MS = 60 * 60 * 1000L
 
-private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, authority: InstallAuthorityIdentity, launcherOnly: Boolean = false) {
+private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, authority: InstallAuthorityIdentity, launcherOnly: Boolean = false): Unit = installerMutex.withLock {
+    if (currentInstallAuthorityIdentity(context, authority.canonicalServer, launcherOnly) != authority) return
     val updates = try {
         api.getTrackedAppUpdates().body() ?: return
     } catch (e: Exception) {
@@ -529,8 +531,8 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
     }
 
     val (launcherUpdates, otherUpdates) = updates.partition { it.isLauncher }
-    val state = TrackedAppUpdateState.load()
     AppInstaller.reconcileOwnedOperations(context)
+    val state = TrackedAppUpdateState.load()
     for (update in if (launcherOnly) launcherUpdates else otherUpdates + launcherUpdates) {
         val releaseId = update.releaseId
         if (releaseId.isNullOrBlank()) {
@@ -538,9 +540,16 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
             continue
         }
         val manifest = try {
-            api.getVerifiedReleaseManifest(update.id, releaseId).body()
+            val response = api.getVerifiedReleaseManifest(update.id, releaseId)
+            if (!response.isSuccessful || response.body() == null) {
+                reportInstallFailure(api, update.id, "Release manifest unavailable (HTTP ${response.code()})")
+            }
+            response.body()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(LOG_TAG, "Skipping ${update.name}: release manifest unavailable", e)
+            reportInstallFailure(api, update.id, "Could not retrieve release manifest")
             null
         } ?: continue
         if (update.isLauncher && (manifest.packageName != context.packageName ||
@@ -560,6 +569,7 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
             !verifiedRelease.isComplete()
         ) {
             Log.w(LOG_TAG, "Skipping ${update.name}: incomplete immutable release manifest")
+            reportInstallFailure(api, update.id, "Release manifest incomplete or inconsistent")
             continue
         }
         val key = update.id.toString()
@@ -575,7 +585,8 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
             }
             else -> Unit
         }
-        if (releaseId == known?.lastInstalledReleaseId) {
+        if (releaseId == known?.lastInstalledReleaseId && installedMatches(context, verifiedRelease.packageName,
+                verifiedRelease.versionCode, verifiedRelease.signerSha256)) {
             continue
         }
         val failedAt = known?.lastFailedAtMs
@@ -604,6 +615,8 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
         // on a download failure (AppInstallReceiver never runs in that case, since installSilently
         // is never reached).
         notifyAppInstalling(context, update.id, update.name)
+        var attemptDirectory: File? = null
+        var retainArtifacts = false
         try {
             // Unique per attempt (not just per app id) - defense in depth alongside the syncMutex
             // above: even a future caller that bypasses the mutex can't have two downloads corrupt
@@ -614,8 +627,11 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
             // The base APK first, then any split APKs (Google Play) - all installed together in
             // one session by installSilently. Progress is reported across all of them combined.
             val urls = manifest.files.map { it.url }
+            val directory = File(context.cacheDir, attempt)
+            check(directory.mkdir()) { "Could not create install staging directory" }
+            attemptDirectory = directory
             val apkFiles = urls.mapIndexed { index, _ ->
-                File(context.cacheDir, if (index == 0) "$attempt.apk" else "${attempt}_split$index.apk")
+                File(directory, if (index == 0) "base.apk" else "split$index.apk")
             }
             val sizes = manifest.files.map { it.size }
             val progress = DownloadProgress(
@@ -674,7 +690,7 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
                     currentInstallAuthorityIdentity(context, authority.canonicalServer, update.isLauncher)?.takeIf { it == authority }
                 },
             )) {
-                is InstallStartResult.Committing, is InstallStartResult.UnknownCommitted -> Unit
+                is InstallStartResult.Committing, is InstallStartResult.UnknownCommitted -> retainArtifacts = true
                 is InstallStartResult.Failed -> reportInstallFailure(api, update.id, result.reason)
                 is InstallStartResult.Ineligible -> reportInstallFailure(api, update.id, result.reason)
             }
@@ -687,6 +703,8 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
             notifyAppInstallResult(context, update.id, update.name, success = false)
             TrackedAppUpdateState.clearAttempt(context, key)
             reportInstallFailure(api, update.id, "Download failed: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            if (!retainArtifacts) attemptDirectory?.deleteRecursively()
         }
     }
 }

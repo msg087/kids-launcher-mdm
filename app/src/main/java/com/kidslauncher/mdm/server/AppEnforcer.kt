@@ -269,11 +269,7 @@ object AppEnforcer {
                 !dpm.isLockTaskPermitted(context.packageName)) {
                 "lock_task_packages_unverified"
             } else {
-                val expectedFeatures = if (locked) {
-                    LOCKED_LOCK_TASK_FEATURES
-                } else {
-                    policy.lockTaskFeatures.toInt()
-                } or DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK
+                val expectedFeatures = kioskFeatures(context, policy, locked, expectedPackages)
                 if (dpm.getLockTaskFeatures(admin) != expectedFeatures) {
                     "lock_task_features_unverified"
                 } else {
@@ -526,8 +522,6 @@ object AppEnforcer {
         val allowedPackages = access.allowedPackages.takeIf { !access.unrestricted }
         val screenLocked = effectivePolicy != null && mdm.lockReason() != LockReason.NONE
         val shouldEngageKiosk = screenLocked || access.requiresManagedHome(effectivePolicy?.kioskDesired == true)
-        val lockTaskFeatures =
-            if (screenLocked) LOCKED_LOCK_TASK_FEATURES.toLong() else effectivePolicy?.lockTaskFeatures ?: 0
         val pinnedPackages =
             if (screenLocked) lockedLockTaskPackages(context, allowedPackages) else allowedPackages.orEmpty() + ownPackage
 
@@ -565,7 +559,7 @@ object AppEnforcer {
         // closed to "not pinned this cycle" is safe either way, since apply() re-runs every ~2
         // minutes (or sooner via SSE push) and will retry.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            val features = lockTaskFeatures.toInt() or DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK
+            val features = kioskFeatures(context, effectivePolicy, screenLocked, pinnedPackages)
             if (!applyLockTaskFeaturesVerified(dpm, admin, features)) {
                 Log.w(LOG_TAG, "Refusing to pin kiosk this cycle - lock task features never verified")
                 return
@@ -606,6 +600,22 @@ object AppEnforcer {
         val keepDialer = dialer != null && (allowedPackages == null || dialer in allowedPackages)
         return setOfNotNull(context.packageName, dialer.takeIf { keepDialer })
     }
+
+    private fun kioskFeatures(context: Context, policy: PolicyResponse?, locked: Boolean, packages: Set<String>): Int {
+        val requested = if (locked) LOCKED_LOCK_TASK_FEATURES else policy?.lockTaskFeatures?.toInt() ?: 0
+        val features = requested or DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK
+        if (features and DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW == 0) return features
+        // Some tablets implement Recents inside the stock launcher. Offering it while its
+        // activity is forbidden produces Android's "System Launcher is not available" dialog.
+        val resources = context.resources
+        val id = resources.getIdentifier("config_recentsComponentName", "string", "android")
+        val recents = if (id == 0) null else ComponentName.unflattenFromString(resources.getString(id))
+        return featuresForRecentsProvider(features, recents?.packageName, packages)
+    }
+
+    internal fun featuresForRecentsProvider(features: Int, provider: String?, packages: Set<String>): Int =
+        if (provider != null && provider !in packages) features and DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW.inv()
+        else features
 
     private fun defaultDialerPackage(context: Context): String? = try {
         (context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager).defaultDialerPackage

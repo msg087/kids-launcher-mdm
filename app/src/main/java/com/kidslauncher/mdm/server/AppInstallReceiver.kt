@@ -11,7 +11,6 @@ import com.kidslauncher.mdm.server.dto.InstallProgressReport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.io.File
 
 private const val LOG_TAG = "AppInstallReceiver"
 
@@ -119,7 +118,7 @@ class AppInstallReceiver : BroadcastReceiver() {
         // packageName == context.packageName comparison - a tracked app's package name is optional
         // now (see kid-phone-server's tracked_app_add.html) and can't be trusted for this.
         if (status != PackageInstaller.STATUS_SUCCESS || !isLauncher) {
-            operation.artifactPaths.forEach { File(it).delete() }
+            AppInstaller.deleteArtifacts(context, operation)
         }
     }
 
@@ -127,7 +126,7 @@ class AppInstallReceiver : BroadcastReceiver() {
         TrackedAppUpdateState.updateOperation(context, operation.installKey, operation.attemptId) {
             it.copy(state = InstallOperationState.FAILED, failureReason = reason)
         }
-        operation.artifactPaths.forEach { File(it).delete() }
+        AppInstaller.deleteArtifacts(context, operation)
     }
 
     /**

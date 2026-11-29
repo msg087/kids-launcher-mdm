@@ -63,16 +63,22 @@ internal fun sha256(file: File): String {
  * Uses PackageManager's supported archive parser rather than attempting to parse APK signing
  * blocks ourselves. Android still performs its final validation at commit time.
  */
-internal fun verifyApkArchive(
+internal fun verifyApkSet(
     packageManager: PackageManager,
-    apk: File,
+    files: List<File>,
     release: VerifiedRelease,
 ): String? {
-    if (apk.length() > MAX_RELEASE_BYTES) return "APK exceeds bounded release size"
+    // Each attempt downloads into a private directory containing only this manifest's bytes.
+    val apk = if (files.size == 1) files.single() else {
+        val directory = files.first().parentFile ?: return "Missing split directory"
+        if (directory.listFiles()?.toSet() != files.toSet()) return "Unexpected files in split directory"
+        directory
+    }
     val info = packageManager.getPackageArchiveInfo(
         apk.absolutePath,
         PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
     ) ?: return "Android could not parse APK archive"
+    if (info.splitNames.orEmpty().size != release.files.size - 1) return "APK split count does not match release"
     if (info.packageName != release.packageName) return "APK package does not match release"
     if (info.longVersionCode != release.versionCode) return "APK version does not match release"
     if (!hasAcceptedSigner(info, release.signerSha256)) return "APK signer does not match release"
@@ -90,12 +96,15 @@ private fun hasAcceptedSigner(info: PackageInfo, expected: String): Boolean {
 }
 
 /** The callback and restart recovery must establish the same installed identity. */
-internal fun installedMatches(context: android.content.Context, operation: InstallOperation): Boolean = try {
+internal fun installedMatches(context: android.content.Context, operation: InstallOperation): Boolean =
+    installedMatches(context, operation.packageName, operation.versionCode, operation.signerSha256)
+
+internal fun installedMatches(context: android.content.Context, packageName: String, versionCode: Long, signer: String): Boolean = try {
     val info = context.packageManager.getPackageInfo(
-        operation.packageName,
+        packageName,
         PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
     )
-    info.longVersionCode == operation.versionCode && hasAcceptedSigner(info, operation.signerSha256)
+    info.longVersionCode == versionCode && hasAcceptedSigner(info, signer)
 } catch (_: PackageManager.NameNotFoundException) {
     false
 } catch (_: SecurityException) {

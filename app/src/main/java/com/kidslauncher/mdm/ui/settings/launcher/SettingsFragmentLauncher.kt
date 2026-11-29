@@ -208,6 +208,10 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
 
         val restrictionsPaused = findPreference<Preference>(mdm.keys().restrictionsPaused())
         restrictionsPaused?.setOnPreferenceChangeListener { _, _ ->
+            if ((activity as? SettingsActivity)?.hasParentAuthorization() != true) {
+                activity?.finish()
+                return@setOnPreferenceChangeListener false
+            }
             // The Preference framework persists the new value right after this listener returns
             // true, synchronously within the same click - posting defers just past that write so
             // AppEnforcer.apply()/reevaluateLockReasonFromCache() (which both re-read the

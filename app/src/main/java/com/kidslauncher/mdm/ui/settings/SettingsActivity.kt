@@ -172,7 +172,20 @@ class SettingsActivity : UIObjectActivity() {
                 return@setOnClickListener
             }
             try {
-                startActivity(Intent(Settings.ACTION_SETTINGS))
+                val intent = Intent(Settings.ACTION_SETTINGS)
+                val target = intent.resolveActivity(packageManager)?.packageName
+                val kiosk = getSystemService(android.app.ActivityManager::class.java)
+                    .lockTaskModeState != android.app.ActivityManager.LOCK_TASK_MODE_NONE
+                val policy = getSystemService(android.app.admin.DevicePolicyManager::class.java)
+                if (kiosk && (target == null || !policy.isLockTaskPermitted(target))) {
+                    AlertDialog.Builder(this)
+                        .setTitle(R.string.home_parent_settings)
+                        .setMessage(R.string.parent_settings_kiosk_hint)
+                        .setPositiveButton(android.R.string.ok, null)
+                        .show()
+                } else {
+                    startActivity(intent)
+                }
             } catch (_: ActivityNotFoundException) {
                 // The system Settings app is suspended/hidden when it's not in the KidMode
                 // allowlist - there is then nothing to resolve this intent to.

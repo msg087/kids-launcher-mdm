@@ -12,6 +12,9 @@ import androidx.recyclerview.widget.RecyclerView
 import com.kidslauncher.mdm.Application
 import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.apps.AbstractDetailedAppInfo
+import com.kidslauncher.mdm.apps.AppFilter
+import com.kidslauncher.mdm.apps.AppInfo
+import com.kidslauncher.mdm.server.cachedPolicy
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.ui.list.apps.showAppContextMenu
 
@@ -76,19 +79,29 @@ class MinimalistHomeAdapter(
     }
 
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-        holder.textView.text = appsListDisplayed[position].getCustomLabel(activity)
+        val app = appsListDisplayed[position]
+        holder.textView.text = app.getCustomLabel(activity)
+        val size = (32 * activity.resources.displayMetrics.density).toInt()
+        val icon = app.getIcon(activity).mutate()
+        icon.setBounds(0, 0, size, size)
+        holder.textView.setCompoundDrawablesRelative(icon, null, null, null)
+        holder.textView.compoundDrawablePadding = size / 3
     }
 
     override fun getItemCount(): Int = appsListDisplayed.size
 
     fun updateAppsList() {
         val selection = LauncherPreferences.minimalist().apps() ?: emptySet()
+        val managed = LauncherPreferences.mdm().enrolled()
+        val assigned = if (managed) cachedPolicy()?.allowlist.orEmpty() else emptyList()
         appsListDisplayed.clear()
         apps.value?.let { all ->
-            appsListDisplayed.addAll(
-                all.filter { selection.contains(it.getRawInfo()) }
-                    .sortedBy { it.getCustomLabel(activity).lowercase() }
-            )
+            val candidates = all.filter {
+                val raw = it.getRawInfo()
+                raw in selection || (raw is AppInfo && raw.packageName != activity.packageName && raw.packageName in assigned)
+            }
+            val visible = if (managed) AppFilter(activity)(candidates) else candidates
+            appsListDisplayed.addAll(visible.sortedBy { it.getCustomLabel(activity).lowercase() })
         }
         notifyDataSetChanged()
     }

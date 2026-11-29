@@ -32,6 +32,7 @@ import com.kidslauncher.mdm.server.AppEnforcer
 import com.kidslauncher.mdm.server.TsnetClient
 import com.kidslauncher.mdm.server.reevaluateLockReasonFromCache
 import com.kidslauncher.mdm.openAppsList
+import com.kidslauncher.mdm.openSettings
 import com.kidslauncher.mdm.openDiscoverApps
 import com.kidslauncher.mdm.server.androidSetupComplete
 import com.kidslauncher.mdm.server.USER_SETUP_COMPLETE_SETTING
@@ -148,6 +149,7 @@ class HomeActivity : UIObjectActivity() {
         binding.homeFindApps.setOnClickListener {
             if (childUsePermitted) openDiscoverApps(this@HomeActivity)
         }
+        binding.homeParentSettings.setOnClickListener { openSettings(this) }
         // Never briefly expose child routes based only on a token/enrollment preference. The
         // readiness projection is the authoritative evidence that policy and mandatory controls
         // were actually observed and applied.

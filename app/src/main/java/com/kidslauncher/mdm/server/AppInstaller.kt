@@ -37,16 +37,38 @@ internal const val PRODUCTION_LAUNCHER_SIGNER_SHA256 =
  * risks the process dying before that line gets to run - see [isLauncher].
  */
 object AppInstaller {
+    internal fun deleteArtifacts(context: Context, operation: InstallOperation) {
+        operation.artifactPaths.map(::File).forEach { file ->
+            file.delete()
+            val directory = file.parentFile
+            if (directory?.parentFile == context.cacheDir && directory.name.startsWith("tracked_app_")) {
+                directory.delete() // Only removes an empty per-attempt directory; legacy files are flat.
+            }
+        }
+    }
     /** Reconciles durable ownership after a process restart; committed sessions are never timed out. */
     fun reconcileOwnedOperations(context: Context) {
         val liveSessions = context.packageManager.packageInstaller.mySessions.map { it.sessionId }.toSet()
         TrackedAppUpdateState.load().forEach { (key, state) ->
             val operation = state.operation ?: return@forEach
+            // Called under the same mutex as staging. Commit intent is persisted before
+            // commit(), so these earlier states cannot be awaiting an installer callback.
+            if (operation.state == InstallOperationState.DOWNLOADING || operation.state == InstallOperationState.VERIFIED) {
+                if (operation.sessionId in liveSessions) {
+                    context.packageManager.packageInstaller.abandonSession(requireNotNull(operation.sessionId))
+                }
+                deleteArtifacts(context, operation)
+                TrackedAppUpdateState.updateOperation(context, key, operation.attemptId) {
+                    it.copy(state = InstallOperationState.FAILED, failureReason = "Interrupted before commit")
+                }
+                TrackedAppUpdateState.clearAttempt(context, key)
+                return@forEach
+            }
             if (operation.state == InstallOperationState.INSTALLED) {
                 // Self-update callbacks may be killed before cleanup. Retain only until the next
                 // durable reconciliation, then remove owned bytes; never use arbitrary callback
                 // paths as cleanup input.
-                operation.artifactPaths.forEach { File(it).delete() }
+                deleteArtifacts(context, operation)
                 TrackedAppUpdateState.updateOperation(context, key, operation.attemptId) {
                     it.copy(artifactPaths = emptyList())
                 }
@@ -78,7 +100,7 @@ object AppInstaller {
             if (installed) {
                 TrackedAppUpdateState.recordInstalled(context, key, operation.releaseTag, operation.releaseId)
             }
-            if (!installed) operation.artifactPaths.forEach { File(it).delete() }
+            if (!installed) deleteArtifacts(context, operation)
         }
     }
 
@@ -117,9 +139,9 @@ object AppInstaller {
             when {
                 file.length() != trusted.size -> "${trusted.name}: size mismatch"
                 !sha256(file).equals(trusted.sha256, ignoreCase = true) -> "${trusted.name}: digest mismatch"
-                else -> verifyApkArchive(context.packageManager, file, release)
+                else -> null
             }
-        }
+        } ?: verifyApkSet(context.packageManager, apkFiles, release)
         if (verificationFailure != null) {
             apkFiles.forEach(File::delete)
             return InstallStartResult.Ineligible(verificationFailure)
