@@ -59,7 +59,7 @@ private var deferredWorkerRunning = false
 private var pendingDeferredWork: DeferredMdmWork? = null
 
 private data class DeferredMdmWork(
-    val policy: PolicyResponse,
+    val policy: PolicyResponse?,
     val authority: InstallAuthorityIdentity,
 )
 
@@ -177,6 +177,8 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
                 lockReason = reason.name,
                 kioskEngaged = observedLockTaskMode in setOf("locked", "pinned"),
                 installedApps = collectInstalledApps(context),
+                onlineWipeV1 = dpm.isDeviceOwnerApp(context.packageName),
+                launcherPolicyV2 = true,
                 appVersion = BuildConfig.VERSION_NAME,
                 appVersionCode = BuildConfig.VERSION_CODE,
                 offlineOverrideUsed = mdm.offlineOverrideUsedPendingReport(),
@@ -211,11 +213,10 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
         )
         if (!response.isSuccessful) {
             Log.w(LOG_TAG, "Status report rejected: HTTP ${response.code()}")
-            return@withLock freshPolicy != null
+        } else {
+            // Clear only after the server accepts the report.
+            mdm.offlineOverrideUsedPendingReport(false)
         }
-        // The report just landed, so this doesn't need to stay pending - if it was never used,
-        // this is a harmless false->false write.
-        mdm.offlineOverrideUsedPendingReport(false)
     } catch (e: Exception) {
         if (e is CancellationException) throw e
         Log.w(LOG_TAG, "Status report failed", e)
@@ -223,9 +224,7 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
 
     // Large APK transfers, DNS-list parsing and telemetry are deliberately detached from the
     // short control path above. A policy/command wake must never wait behind them.
-    if (freshPolicy != null) {
-        requestDeferredMdmWork(context.applicationContext, freshPolicy, serverUrl)
-    }
+    requestDeferredMdmWork(context.applicationContext, freshPolicy, serverUrl)
 
     return freshPolicy != null
 }
@@ -233,10 +232,10 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
 /** One coalesced bulk lane. It cannot hold [syncMutex] or create one queued coroutine per wake. */
 private fun requestDeferredMdmWork(
     context: Context,
-    policy: PolicyResponse,
+    policy: PolicyResponse?,
     serverUrl: String,
 ) {
-    val authority = currentInstallAuthorityIdentity(context, serverUrl) ?: return
+    val authority = currentInstallAuthorityIdentity(context, serverUrl, launcherOnly = true) ?: return
     val launchWorker = synchronized(deferredWorkLock) {
         // Keep only the newest accepted policy/authority. A same-origin re-enrollment therefore
         // replaces, rather than queues behind, work authenticated for the old generation.
@@ -276,6 +275,11 @@ private suspend fun performDeferredMdmWork(context: Context, work: DeferredMdmWo
     // This lane installs tracked apps. A worker queued just before (or during) native
     // provisioning must not outlive the setup gate and mutate the device under the wizard.
     if (!androidSetupComplete(context)) return
+    if (work.policy == null || currentInstallAuthorityIdentity(context, work.authority.canonicalServer) == null) {
+        val api = currentApiForAuthority(context, work.authority, launcherOnly = true)?.api ?: return
+        checkForTrackedAppUpdates(context, api, work.authority, launcherOnly = true)
+        return
+    }
     // A queued wake is inert after re-enrollment, even when the server origin did not change.
     if (currentInstallAuthorityIdentity(context, work.authority.canonicalServer) != work.authority) return
     // Parent evidence is latency-sensitive and must not sit behind APK transfers.
@@ -292,9 +296,10 @@ private data class AuthorizedMdmApi(val api: MdmApi, val serverUrl: String)
 private fun currentApiForAuthority(
     context: Context,
     authority: InstallAuthorityIdentity,
+    launcherOnly: Boolean = false,
 ): AuthorizedMdmApi? {
     val credentials = BootState.credentials(context) ?: return null
-    if (currentInstallAuthorityIdentity(context, credentials.serverUrl) != authority) return null
+    if (currentInstallAuthorityIdentity(context, credentials.serverUrl, launcherOnly) != authority) return null
     return AuthorizedMdmApi(createMdmApi(credentials.serverUrl, credentials.deviceToken), credentials.serverUrl)
 }
 
@@ -357,6 +362,31 @@ internal suspend fun dispatchPendingCommand(
         dispatchLegacyCommand(context, api, dpm, admin, pending)
         return
     }
+    if (pending.command == "wipe") {
+        if (SetupLifecycle.canonicalHttpsOrigin(credentials.serverUrl) == null ||
+            generation.isNullOrBlank() || !uuid.matches(Regex("[0-9a-f]{32}"))
+        ) return
+        val started = android.os.SystemClock.elapsedRealtime()
+        val remaining = try {
+            api.claimWipe(uuid, generation).body() ?: return
+        } catch (_: java.io.IOException) {
+            return
+        }
+        val latest = BootState.credentials(context)
+        // Subtract the entire round-trip plus one second for the server's whole-second clock.
+        // A lost or stale response cannot be reused; another claim is refused by the server.
+        if (latest == credentials && remaining in 2L..120L &&
+            android.os.SystemClock.elapsedRealtime() - started < (remaining - 1) * 1000 &&
+            dpm.isDeviceOwnerApp(context.packageName)
+        ) {
+            try {
+                dpm.wipeDevice(0)
+            } catch (_: SecurityException) {
+                Log.w(LOG_TAG, "Android refused the authorized factory reset")
+            }
+        }
+        return
+    }
     if (CommandLedger.find(context, server, generation, uuid) != null) {
         retryCommandResults(context, api, server, generation)
         return
@@ -380,8 +410,6 @@ internal suspend fun dispatchPendingCommand(
         "stop_ring" -> { LocateCommands.stopRingAndRestore(context); true to "stopped" }
         "lock" -> LocateCommands.lock(dpm, admin).let { it to if (it) "locked" else "failed to lock" }
         "locate" -> true to "attached to next report"
-        // No live wipe: server currently lacks authenticated time and enrollment-generation fields.
-        "wipe" -> false to "unsupported: destructive authorization cannot be established"
         else -> false to "unsupported command"
     }
     CommandLedger.put(
@@ -489,7 +517,7 @@ private const val INSTALL_ATTEMPT_TIMEOUT_MS = 10 * 60 * 1000L
 // lastFailedTag short of the upstream release itself changing).
 private const val FAILED_RETRY_BACKOFF_MS = 60 * 60 * 1000L
 
-private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, authority: InstallAuthorityIdentity) {
+private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, authority: InstallAuthorityIdentity, launcherOnly: Boolean = false) {
     val updates = try {
         api.getTrackedAppUpdates().body() ?: return
     } catch (e: Exception) {
@@ -500,7 +528,7 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
     val (launcherUpdates, otherUpdates) = updates.partition { it.isLauncher }
     val state = TrackedAppUpdateState.load()
     AppInstaller.reconcileOwnedOperations(context)
-    for (update in otherUpdates + launcherUpdates) {
+    for (update in if (launcherOnly) launcherUpdates else otherUpdates + launcherUpdates) {
         val releaseId = update.releaseId
         if (releaseId.isNullOrBlank()) {
             Log.w(LOG_TAG, "Skipping ${update.name}: legacy update has no immutable release_id")
@@ -512,6 +540,9 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
             Log.w(LOG_TAG, "Skipping ${update.name}: release manifest unavailable", e)
             null
         } ?: continue
+        if (update.isLauncher && (manifest.packageName != context.packageName ||
+                manifest.versionCode <= BuildConfig.VERSION_CODE ||
+                !manifest.signerSha256.equals(PRODUCTION_LAUNCHER_SIGNER_SHA256, true))) continue
         val verifiedRelease = VerifiedRelease(
             releaseId = manifest.releaseId,
             packageName = manifest.packageName,
@@ -637,7 +668,7 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
             when (val result = AppInstaller.installSilently(
                 context, apkFiles, key, update.name, update.isLauncher, update.releaseTag, verifiedRelease,
                 CurrentAssignmentAuthorization(api, update.id, verifiedRelease) {
-                    currentInstallAuthorityIdentity(context, authority.canonicalServer)?.takeIf { it == authority }
+                    currentInstallAuthorityIdentity(context, authority.canonicalServer, update.isLauncher)?.takeIf { it == authority }
                 },
             )) {
                 is InstallStartResult.Committing, is InstallStartResult.UnknownCommitted -> Unit
@@ -661,8 +692,9 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
 internal fun currentInstallAuthorityIdentity(
     context: Context,
     configuredServerUrl: String,
+    launcherOnly: Boolean = false,
 ): InstallAuthorityIdentity? =
-    installAuthorityIdentity(currentSetupAuthority(context), configuredServerUrl)
+    installAuthorityIdentity(if (launcherOnly) launcherUpdateAuthority(context) else currentSetupAuthority(context), configuredServerUrl)
 
 private const val SOURCE_SERVER = "server"
 

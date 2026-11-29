@@ -51,6 +51,7 @@ class CurrentAssignmentAuthorization(
         if (!manifestMatches(manifest, release)) {
             return InstallAuthorizationResult.Withheld("Current immutable manifest changed")
         }
+        if (identity() != authority) return InstallAuthorizationResult.Withheld("Enrollment changed during authorization")
         return InstallAuthorizationResult.Authorized(authority)
     }
 }

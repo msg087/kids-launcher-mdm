@@ -135,7 +135,23 @@ fun currentSetupAuthority(context: Context): Pair<String, String>? {
     return operation.serverUrl to operation.enrollmentGeneration!!
 }
 
-/** Validates and atomically replaces a bootstrap handoff before any network request is allowed. */
+/** An enrolled Device Owner may repair its own pinned launcher before ordinary installs open. */
+internal fun launcherUpdateAuthority(context: Context): Pair<String, String>? {
+    currentSetupAuthority(context)?.let { return it }
+    if (!androidSetupComplete(context) ||
+        !context.getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(context.packageName)
+    ) return null
+    val operation = SetupStore.read(context) ?: return null
+    val generation = operation.enrollmentGeneration ?: return null
+    val live = BootState.credentials(context) ?: return null
+    if (!SetupLifecycle.hasDurableHandoff(operation) ||
+        operation.deviceToken == null || live.deviceToken != operation.deviceToken ||
+        live.enrollmentGeneration != generation ||
+        SetupLifecycle.canonicalHttpsOrigin(live.serverUrl) != operation.serverUrl
+    ) return null
+    return operation.serverUrl to generation
+}
+
 fun rememberProvisioningExtras(context: Context, bundle: PersistableBundle?) {
     val extras = ProvisioningExtras.fromAdminExtrasBundle(bundle) ?: return
     val operation = SetupLifecycle.bootstrap(

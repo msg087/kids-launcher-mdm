@@ -69,6 +69,9 @@ interface MdmApi {
     @POST("api/devices/command-result")
     suspend fun sendCommandResult(@Body request: CommandResultRequest): Response<Unit>
 
+    @POST("api/devices/wipe/{uuid}/claim")
+    suspend fun claimWipe(@Path("uuid") uuid: String, @Body generation: String): Response<Long>
+
     /** Before-first-unlock heartbeat - see [LockedReportRequest]. Servers before 0.20.0 answer 404. */
     /** Server v0.24.0+ - only accepted while the parent has "Sign in using a phone" open. */
     @POST("api/devices/play-signin")

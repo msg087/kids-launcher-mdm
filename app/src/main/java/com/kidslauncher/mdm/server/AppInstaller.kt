@@ -24,7 +24,7 @@ const val APP_INSTALL_ATTEMPT_ID_EXTRA = "attempt_id"
 const val APP_INSTALL_PACKAGE_NAME_EXTRA = "expected_package_name"
 const val APP_UNINSTALL_ACTION = "com.kidslauncher.mdm.APP_UNINSTALL_RESULT"
 const val APP_UNINSTALL_PACKAGE_NAME_EXTRA = "package_name"
-private const val PRODUCTION_LAUNCHER_SIGNER_SHA256 =
+internal const val PRODUCTION_LAUNCHER_SIGNER_SHA256 =
     "7212a57fc358f304fe775f3b227737355afb3f8a08969685e9fb571e6cbb5d8e"
 
 /**
@@ -55,7 +55,7 @@ object AppInstaller {
             if (operation.state != InstallOperationState.COMMITTING) return@forEach
             if (operation.sessionId in liveSessions) return@forEach
             val currentIdentity = operation.canonicalServer?.let {
-                currentInstallAuthorityIdentity(context, it)
+                currentInstallAuthorityIdentity(context, it, operation.isLauncher)
             }
             if (currentIdentity == null ||
                 currentIdentity.canonicalServer != operation.canonicalServer ||

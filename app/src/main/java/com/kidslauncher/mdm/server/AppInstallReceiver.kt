@@ -52,7 +52,7 @@ class AppInstallReceiver : BroadcastReceiver() {
             return
         }
         val currentIdentity = operation.canonicalServer?.let {
-            currentInstallAuthorityIdentity(context, it)
+            currentInstallAuthorityIdentity(context, it, operation.isLauncher)
         }
         if (currentIdentity == null ||
             currentIdentity.canonicalServer != operation.canonicalServer ||

@@ -7,6 +7,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InstallAuthorizationTest {
+    @Test
+    fun statusAdvertisesMinimalPolicySupportEvenWithDefaultJsonEncoding() {
+        val report = com.kidslauncher.mdm.server.dto.StatusReportRequest(
+            lockReason = "NONE", kioskEngaged = false, launcherPolicyV2 = true,
+        )
+        val json = ServerJson.encodeToString(report)
+        assertTrue(json.contains("\"launcher_policy_v2\":true"))
+        assertFalse(json.contains("\"online_wipe_v1\":true"))
+    }
     private fun update(releaseId: String? = "release-1") = TrackedAppUpdate(
         id = 7,
         name = "Example",

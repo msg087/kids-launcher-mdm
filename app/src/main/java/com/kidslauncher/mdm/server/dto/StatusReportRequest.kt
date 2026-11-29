@@ -26,12 +26,13 @@ data class StatusReportRequest(
     /** Intended packages are separate from Android's observed NONE/PINNED/LOCKED mode. */
     val desiredLockTaskPackages: List<String>? = null,
     val observedLockTaskMode: String? = null,
-    val launcherPolicyV2: Boolean = true,
+    val launcherPolicyV2: Boolean,
     /**
      * Kept false until the server supplies an authenticated enrollment generation and time basis.
      * This prevents it from issuing expiry-bound destructive work to this client.
      */
     val durableCommandsV1: Boolean = false,
+    val onlineWipeV1: Boolean = false,
     val sdkInt: Int? = null,
     val abiList: List<String>? = null,
     val buildFingerprint: String? = null,
