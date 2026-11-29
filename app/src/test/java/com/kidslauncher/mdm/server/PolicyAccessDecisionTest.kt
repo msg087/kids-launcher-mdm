@@ -6,6 +6,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PolicyAccessDecisionTest {
+    @Test fun `empty active policy still requires managed Home while protected setup and legacy unrestricted do not`() {
+        val minimal = PolicyResponse(policyState = "active", appAccessMode = POLICY_ACCESS_ALLOWLIST, allowlist = emptyList())
+        val access = PolicyAccessDecision.from(minimal)
+        assertTrue(access.requiresManagedHome(true))
+        assertFalse(access.requiresManagedHome(false))
+        assertFalse(access.allows("com.android.settings"))
+        assertFalse(PolicyAccessDecision.from(minimal.copy(policyState = "setup_required")).requiresManagedHome(true))
+        assertFalse(PolicyAccessDecision.from(PolicyResponse()).requiresManagedHome(true))
+    }
     @Test fun `missing accepted policy is protected setup`() {
         assertFalse(PolicyAccessDecision.from(null).allows("game.example"))
     }

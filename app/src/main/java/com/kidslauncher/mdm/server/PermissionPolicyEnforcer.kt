@@ -159,7 +159,14 @@ internal object PermissionPolicyEnforcer {
         for ((packageName, permissions) in policy.apps) {
             if (packageName !in targets) {
                 if (reportExcludedApps) {
-                    results += PermissionResult(packageName, "*", "default", "refused", "package is not a safe user-facing target")
+                    val reason = when {
+                        packageName == context.packageName -> "Device Owner is outside app permission policy"
+                        !installedForUser(context, packageName) -> "package is not installed for this user"
+                        else -> null
+                    }
+                    results += PermissionResult(packageName, "*", "default",
+                        if (reason == null) "refused" else "not_applicable",
+                        reason ?: "package is not a safe user-facing target")
                 }
                 continue
             }
@@ -171,6 +178,13 @@ internal object PermissionPolicyEnforcer {
             }
         }
         return rules
+    }
+
+    private fun installedForUser(context: Context, packageName: String): Boolean = try {
+        val info = context.packageManager.getApplicationInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+        info.flags and android.content.pm.ApplicationInfo.FLAG_INSTALLED != 0
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
     }
 
     private fun addRule(rules: MutableMap<String, String>, packageName: String, permission: String, state: String, results: MutableList<PermissionResult>) {

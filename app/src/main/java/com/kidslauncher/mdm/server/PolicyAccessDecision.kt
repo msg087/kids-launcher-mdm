@@ -17,6 +17,8 @@ internal data class PolicyAccessDecision(
 ) {
     fun allows(packageName: String): Boolean = unrestricted || packageName in allowedPackages
 
+    fun requiresManagedHome(kioskDesired: Boolean) = kioskDesired && !unrestricted && !protectedSetup
+
     companion object {
         fun from(policy: PolicyResponse?): PolicyAccessDecision {
             if (policy == null) return PolicyAccessDecision(

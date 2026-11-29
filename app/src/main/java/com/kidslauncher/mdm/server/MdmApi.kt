@@ -61,6 +61,7 @@ interface MdmApi {
     suspend fun enroll(@Body request: EnrollRequest): Response<EnrollResponse>
 
     @GET("api/devices/policy")
+    @retrofit2.http.Headers("X-Kids-Policy-Format: 2")
     suspend fun getPolicy(): Response<PolicyResponse>
 
     @POST("api/devices/status")

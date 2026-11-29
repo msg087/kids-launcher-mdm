@@ -218,31 +218,45 @@ object AppEnforcer {
      * @return a stable failed-control code, or null when the observed setup controls converge.
      */
     internal fun mandatorySetupFailure(context: Context, policy: PolicyResponse?): String? {
-        val rejected = lastControlResults().firstOrNull {
+        val rejected = lastControlResults().filter {
             it.outcome !in setOf("applied", "unchanged", "not_applicable")
         }
-        if (rejected != null) return "${rejected.control}:${rejected.outcome}"
 
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         if (!dpm.isDeviceOwnerApp(context.packageName)) return "device_owner_missing"
 
-        val requiredPolicy = policy ?: return null
-        val access = PolicyAccessDecision.from(requiredPolicy)
-        if (!requiredPolicy.kioskDesired || access.unrestricted || access.allowedPackages.isEmpty()) {
+        val access = PolicyAccessDecision.from(policy)
+        val needsKiosk = access.requiresManagedHome(policy?.kioskDesired == true)
+        // Keep reporting the refusals. Only these denied system surfaces can rely on
+        // verified managed kiosk containment instead, including starts into an existing task.
+        val fallbackPackages = mutableSetOf<String>()
+        for (result in rejected) {
+            val pkg = result.desired.substringBefore('=')
+            if (needsKiosk && result.outcome == "refused" &&
+                result.control in setOf("package_suspension", "package_hidden") &&
+                pkg in setOf("com.android.settings", "com.google.android.apps.work.clouddpc") &&
+                result.desired == "$pkg=true" && !access.allows(pkg)
+            ) fallbackPackages += pkg else return "${result.control}:${result.outcome}"
+        }
+        if (!needsKiosk) {
             return null
         }
         return try {
             val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
-            if (context.packageName !in dpm.getLockTaskPackages(admin)) {
+            val permitted = dpm.getLockTaskPackages(admin).toSet()
+            if (context.packageName !in permitted || permitted != lastDesiredLockTaskPackages().toSet() ||
+                fallbackPackages.any { dpm.isLockTaskPermitted(it) }) {
                 "lock_task_packages_unverified"
             } else {
                 val expectedFeatures = if (LauncherPreferences.mdm().lockReason() != LockReason.NONE) {
                     LOCKED_LOCK_TASK_FEATURES
                 } else {
-                    requiredPolicy.lockTaskFeatures.toInt()
-                }
+                    policy!!.lockTaskFeatures.toInt()
+                } or DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK
                 if (dpm.getLockTaskFeatures(admin) != expectedFeatures) {
                     "lock_task_features_unverified"
+                } else if (observedLockTaskMode(context) != "locked") {
+                    "managed_kiosk_pending"
                 } else {
                     null
                 }
@@ -492,8 +506,7 @@ object AppEnforcer {
         val access = PolicyAccessDecision.from(effectivePolicy)
         val allowedPackages = access.allowedPackages.takeIf { !access.unrestricted }
         val screenLocked = effectivePolicy != null && mdm.lockReason() != LockReason.NONE
-        val shouldEngageKiosk = screenLocked || (allowedPackages != null && allowedPackages.isNotEmpty() &&
-            effectivePolicy?.kioskDesired == true)
+        val shouldEngageKiosk = screenLocked || access.requiresManagedHome(effectivePolicy?.kioskDesired == true)
         val lockTaskFeatures =
             if (screenLocked) LOCKED_LOCK_TASK_FEATURES.toLong() else effectivePolicy?.lockTaskFeatures ?: 0
         val pinnedPackages =
@@ -533,7 +546,8 @@ object AppEnforcer {
         // closed to "not pinned this cycle" is safe either way, since apply() re-runs every ~2
         // minutes (or sooner via SSE push) and will retry.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            if (!applyLockTaskFeaturesVerified(dpm, admin, lockTaskFeatures.toInt())) {
+            val features = lockTaskFeatures.toInt() or DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK
+            if (!applyLockTaskFeaturesVerified(dpm, admin, features)) {
                 Log.w(LOG_TAG, "Refusing to pin kiosk this cycle - lock task features never verified")
                 return
             }

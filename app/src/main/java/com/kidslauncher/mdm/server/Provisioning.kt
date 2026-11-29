@@ -295,10 +295,13 @@ private suspend fun reconcileProvisioningLocked(context: Context): Result<Unit> 
     // On first contact the server can withhold an empty allowlist until it receives the
     // launcher's capabilities in the status POST at the end of that same sync. Fetch again
     // once, rather than canceling Android's provisioning wizard after a successful check-in.
-    val policyFetched = performMdmSync(context) || performMdmSync(context)
+    var reason = "policy_cache_unavailable"
+    val reportFailure: (String) -> Unit = { reason = it }
+    val policyFetched = performMdmSync(context, reportFailure) || performMdmSync(context, reportFailure)
     if (!policyFetched || cachedPolicy() == null) {
-        SetupStore.write(context, SetupLifecycle.failed(operation, "initial_policy_unavailable"))
-        SetupDiagnostics.record(context, "initial_policy_unavailable")
+        if (policyFetched) reason = "policy_cache_unavailable"
+        SetupStore.write(context, SetupLifecycle.failed(operation, "initial_policy_unavailable", reason))
+        SetupDiagnostics.record(context, reason)
         return Result.failure(IllegalStateException("initial policy unavailable"))
     }
     return completeMandatorySetup(context, cachedPolicy())
@@ -325,7 +328,7 @@ private fun completeMandatorySetup(context: Context, acceptedPolicy: PolicyRespo
         SetupDiagnostics.record(context, "server_setup_required")
         return Result.failure(IllegalStateException("server still requires setup"))
     }
-    val mandatoryFailure = AppEnforcer.mandatorySetupFailure(context, policy)
+    val mandatoryFailure = AppEnforcer.mandatorySetupFailure(context, policy) ?: operation.mandatoryControl
     if (mandatoryFailure != null) {
         operation = operation.copy(
             phase = SetupPhase.APPLYING_MANDATORY_CONTROLS,

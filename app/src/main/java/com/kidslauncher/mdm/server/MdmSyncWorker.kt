@@ -75,12 +75,13 @@ private data class DeferredMdmWork(
  * network contact happened, for callers like the "Sync now" button that want to tell the user
  * the truth about whether it worked.
  */
-suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
+suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {}): Boolean = syncMutex.withLock {
     if (!androidSetupComplete(context)) return false
     val mdm = LauncherPreferences.mdm()
     val serverUrl = mdm.serverUrl()
     val deviceToken = mdm.deviceToken()
     if (serverUrl.isNullOrBlank() || deviceToken.isNullOrBlank()) {
+        policyFailure("policy_credentials_missing")
         return false
     }
     // Keeps Find My Device's before-first-unlock copy of these two in step - see BootState.
@@ -96,10 +97,11 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
     val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
 
-    val fetchedPolicy = fetchPolicy(api)
+    val fetchedPolicy = fetchPolicy(api, policyFailure)
     // A transport success is not authority to replace the accepted local policy. In particular,
     // never let a corrupt/newer-incompatible response or a revision rollback reopen a device.
     val freshPolicy = fetchedPolicy?.takeIf { acceptFetchedPolicy(it) }
+    if (fetchedPolicy != null && freshPolicy == null) policyFailure("policy_authority_rejected")
     if (freshPolicy != null) {
         // Real server contact just succeeded - the offline override's whole job (bridging the gap
         // until the device can hear from the server again) is done, so let real policy reassert
@@ -154,7 +156,7 @@ suspend fun performMdmSync(context: Context): Boolean = syncMutex.withLock {
     val kioskConverged = if (desiredLockTaskPackages.isEmpty()) {
         observedLockTaskMode == "none"
     } else {
-        observedLockTaskMode in setOf("locked", "pinned")
+        observedLockTaskMode == "locked"
     }
     if (!kioskConverged) {
         controlFailures += com.kidslauncher.mdm.server.dto.ControlFailure(
@@ -955,16 +957,18 @@ private fun collectInstalledApps(context: Context): List<InstalledApp> {
         .distinctBy { it.packageName }
 }
 
-private suspend fun fetchPolicy(api: MdmApi): PolicyResponse? {
+private suspend fun fetchPolicy(api: MdmApi, failure: (String) -> Unit): PolicyResponse? {
     return try {
         val response = api.getPolicy()
         if (!response.isSuccessful) {
+            failure("policy_http_${response.code()}")
             Log.w(LOG_TAG, "Policy fetch rejected: HTTP ${response.code()}")
             return null
         }
-        response.body()
+        response.body().also { if (it == null) failure("policy_empty_response") }
     } catch (e: Exception) {
         if (e is CancellationException) throw e
+        failure(if (e is java.io.IOException) "policy_connection_failed" else "policy_response_invalid")
         Log.w(LOG_TAG, "Policy fetch failed, falling back to cache", e)
         null
     }

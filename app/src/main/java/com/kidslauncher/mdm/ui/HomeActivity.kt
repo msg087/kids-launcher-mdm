@@ -302,6 +302,22 @@ class HomeActivity : UIObjectActivity() {
                     return@runOnUiThread
                 }
                 renderSetupReadiness(readiness)
+                if (readiness.phase == SetupPhase.APPLYING_MANDATORY_CONTROLS &&
+                    readiness.failedControl == "managed_kiosk_pending" && homeResumed &&
+                    androidSetupComplete(this@HomeActivity) && isManagedOwner() &&
+                    getSystemService(DevicePolicyManager::class.java).isLockTaskPermitted(packageName) &&
+                    getSystemService(ActivityManager::class.java).lockTaskModeState != ActivityManager.LOCK_TASK_MODE_LOCKED
+                ) {
+                    try {
+                        startLockTask()
+                    } catch (e: RuntimeException) {
+                        android.util.Log.w("HomeActivity", "Could not pin protected setup", e)
+                    }
+                    if (getSystemService(ActivityManager::class.java).lockTaskModeState == ActivityManager.LOCK_TASK_MODE_LOCKED) {
+                        refreshSetupReadiness(reconcileIfPending = true)
+                        return@runOnUiThread
+                    }
+                }
                 if (reconcileIfPending && !readiness.childUsePermitted && readiness.failedControl != "missing_bootstrap") {
                     reconcileProvisioning(this@HomeActivity).invokeOnCompletion {
                         runOnUiThread { if (generation == readinessGeneration) refreshSetupReadiness() }
@@ -355,8 +371,14 @@ class HomeActivity : UIObjectActivity() {
             },
         )
         binding.homeSetupDetail.text = readiness.failedControl?.let { failed ->
-            if (failed == "server_setup_required") getString(R.string.compliance_parent_policy)
-            else getString(R.string.home_setup_control_failed, failed)
+            when {
+                failed == "server_setup_required" -> getString(R.string.compliance_parent_policy)
+                failed == "policy_connection_failed" -> getString(R.string.home_setup_policy_connection)
+                failed.startsWith("policy_http_") -> getString(R.string.home_setup_policy_http, failed.removePrefix("policy_http_"))
+                failed == "policy_authority_rejected" -> getString(R.string.home_setup_policy_rejected)
+                failed == "managed_kiosk_pending" -> getString(R.string.home_setup_kiosk_pending)
+                else -> getString(R.string.home_setup_control_failed, failed)
+            }
         } ?: getString(
             when (readiness.nextAction) {
                 SetupAction.WAIT_FOR_DEVICE_OWNER -> R.string.home_setup_wait_for_owner_detail

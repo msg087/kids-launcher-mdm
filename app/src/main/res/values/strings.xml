@@ -164,6 +164,10 @@
     <string name="home_setup_scan_new_qr_detail">Ask a parent to scan a new setup code.</string>
     <string name="home_setup_contact_parent_detail">Ask a parent to check the tablet’s setup.</string>
     <string name="home_setup_retry">Try again</string>
+    <string name="home_setup_policy_connection">Kids MDM could not reach the policy server. Check the tablet’s connection, then try again.</string>
+    <string name="home_setup_policy_http">The server could not deliver this tablet’s policy (HTTP %1$s).</string>
+    <string name="home_setup_policy_rejected">The policy did not match the tablet’s accepted policy version or enrollment. Setup remains protected.</string>
+    <string name="home_setup_kiosk_pending">Waiting for Android to pin Kids MDM as the managed Home screen.</string>
     <string name="compliance_checking">Saving the management handoff so Android can finish setup…</string>
     <string name="compliance_parent_policy">On the parent dashboard, open this device and apply its app list, or select Activate empty app list. Then tap Try again here.</string>
     <string name="compliance_back">Return to Android setup</string>
