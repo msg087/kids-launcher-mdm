@@ -155,8 +155,7 @@ object DnsFilterEngine {
      * Forwards an allowed DNS query to the admin-configured public upstream over DNS-over-TLS
      * (RFC 7858: a 2-byte big-endian length prefix, then the raw DNS message, over TLS on port
      * 853) - a small, well-defined protocol, no library needed. Returns the raw response message
-     * bytes, or null on any failure (caller should just drop the query - the client's own retry/
-     * timeout handles a dropped response the same as any transient DNS failure).
+     * bytes on success. The service records forwarding failures and drops unanswered queries.
      *
      * [protectSocket] must be [android.net.VpnService.protect], called on the plain TCP socket
      * before the TLS handshake - without it, this connection would itself get swept into
@@ -171,54 +170,46 @@ object DnsFilterEngine {
      * validated against the name the cert was actually issued for, not the bare IP (a bare
      * SSLSocket does not do this by default unless explicitly configured, unlike HttpsURLConnection).
      */
-    fun resolveUpstream(query: ByteArray, upstream: String, protectSocket: (Socket) -> Boolean): ByteArray? {
-        if (query.size !in 12..MAX_DNS_MESSAGE_BYTES) {
-            Log.w(LOG_TAG, "Dropped invalid-size DNS query (${query.size} bytes)")
-            return null
-        }
+    fun resolveUpstream(query: ByteArray, upstream: String, protectSocket: (Socket) -> Boolean): ByteArray {
+        require(query.size in 12..MAX_DNS_MESSAGE_BYTES) { "Invalid DNS query size" }
         val (ip, tlsHostname) = upstreamServers[upstream] ?: upstreamServers.getValue("cloudflare")
-        return try {
-            Socket().use { plain ->
-                if (!protectSocket(plain)) {
-                    Log.w(LOG_TAG, "VPN refused to protect upstream DNS socket")
-                    return null
-                }
-                plain.connect(InetSocketAddress(ip, 853), 5000)
-                // SSLSocketFactory.getDefault()'s *declared* return type is the base SocketFactory
-                // class (a real JDK API quirk, not a typo) - createSocket(Socket, String, int,
-                // boolean) is only declared on SSLSocketFactory itself, so an explicit cast is
-                // required even though the runtime object always actually is one.
-                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                val tls = factory.createSocket(plain, tlsHostname, 853, true) as SSLSocket
-                tls.use { socket ->
-                    val params = socket.sslParameters
-                    params.endpointIdentificationAlgorithm = "HTTPS"
-                    params.serverNames = listOf(SNIHostName(tlsHostname))
-                    socket.sslParameters = params
-                    socket.soTimeout = 5000
-                    socket.startHandshake()
+        return Socket().use { plain ->
+            connectProtected(plain, InetSocketAddress(ip, 853), protectSocket)
+            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val tls = factory.createSocket(plain, tlsHostname, 853, true) as SSLSocket
+            tls.use { socket ->
+                val params = socket.sslParameters
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                params.serverNames = listOf(SNIHostName(tlsHostname))
+                socket.sslParameters = params
+                socket.soTimeout = 5000
+                socket.startHandshake()
 
-                    val out = socket.outputStream
-                    out.write(byteArrayOf((query.size shr 8).toByte(), (query.size and 0xFF).toByte()))
-                    out.write(query)
-                    out.flush()
+                val out = socket.outputStream
+                out.write(byteArrayOf((query.size shr 8).toByte(), (query.size and 0xFF).toByte()))
+                out.write(query)
+                out.flush()
 
-                    val input = socket.inputStream
-                    val lenBytes = ByteArray(2)
-                    readFully(input, lenBytes)
-                    val respLen = ((lenBytes[0].toInt() and 0xFF) shl 8) or (lenBytes[1].toInt() and 0xFF)
-                    if (respLen !in 12..MAX_DNS_MESSAGE_BYTES) {
-                        throw IOException("upstream DNS response has invalid size: $respLen")
-                    }
-                    val resp = ByteArray(respLen)
-                    readFully(input, resp)
-                    resp
+                val input = socket.inputStream
+                val lenBytes = ByteArray(2)
+                readFully(input, lenBytes)
+                val respLen = ((lenBytes[0].toInt() and 0xFF) shl 8) or (lenBytes[1].toInt() and 0xFF)
+                if (respLen !in 12..MAX_DNS_MESSAGE_BYTES) {
+                    throw IOException("upstream DNS response has invalid size: $respLen")
                 }
+                val resp = ByteArray(respLen)
+                readFully(input, resp)
+                resp
             }
-        } catch (e: Exception) {
-            Log.w(LOG_TAG, "Upstream DoT query to $upstream failed", e)
-            null
         }
+    }
+
+    internal fun connectProtected(socket: Socket, upstream: InetSocketAddress, protectSocket: (Socket) -> Boolean) {
+        // Android's Socket() creates its native descriptor lazily. Local bind creates
+        // it without sending traffic; VpnService.protect must mark it before connect.
+        socket.bind(InetSocketAddress(0))
+        if (!protectSocket(socket)) throw IOException("VPN refused to protect upstream DNS socket")
+        socket.connect(upstream, 5000)
     }
 
     private fun readFully(input: InputStream, buf: ByteArray) {

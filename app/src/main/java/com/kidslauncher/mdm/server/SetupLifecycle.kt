@@ -20,7 +20,13 @@ data class SetupReadiness(
     val acceptedPolicyRevision: Long? = null,
     val appliedPolicyRevision: Long? = null,
     val childUsePermitted: Boolean = false,
-)
+) {
+    val waitingForServer: Boolean get() = phase == SetupPhase.RECOVERY &&
+        (failedControl in setOf("initial_policy_unavailable", "enrollment_network",
+            "enrollment_server_error", "policy_dns_failed", "policy_request_timeout",
+            "policy_connect_failed", "policy_connection_failed", "policy_http_408", "policy_http_429") ||
+            failedControl?.removePrefix("policy_http_")?.toIntOrNull() in 500..599)
+}
 
 data class SetupOperation(
     val serverUrl: String,

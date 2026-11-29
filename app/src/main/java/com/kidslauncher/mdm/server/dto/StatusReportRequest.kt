@@ -11,6 +11,7 @@ data class StatusReportRequest(
     val installedApps: List<InstalledApp>? = null,
     val appVersion: String? = null,
     val appVersionCode: Int? = null,
+    val dnsForwardingStatus: String? = null,
     val offlineOverrideUsed: Boolean = false,
     val location: LocationReport? = null,
     /** Whether Android's usage access is granted - app-group daily limits need it. */

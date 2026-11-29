@@ -135,7 +135,7 @@ class CommandListenerService : Service() {
      * fixed in [TsnetClient.connect] itself. [connect] already retries via [scheduleReconnect] until
      * this succeeds, so rebuilding here each time costs nothing extra.
      */
-    private fun buildClient(): OkHttpClient {
+    private fun buildClient(host: String): OkHttpClient {
         val builder = OkHttpClient.Builder()
             // The server sends a keep-alive comment every 15s (kid-phone-server's
             // commands_stream), so a healthy stream never goes this long without data. This used
@@ -145,7 +145,7 @@ class CommandListenerService : Service() {
             // only arrived on the 5-minute periodic sync (reported live, 2026-11-13). Timing out
             // fires onFailure, which reconnects.
             .readTimeout(STREAM_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        TsnetClient.proxy()?.let { builder.proxy(it) }
+        builder.configureManagementTransport(host)
         return builder.build()
     }
 
@@ -277,7 +277,7 @@ class CommandListenerService : Service() {
             .header("Authorization", "Bearer ${credentials.deviceToken}")
             .build()
 
-        eventSource = EventSources.createFactory(buildClient()).newEventSource(
+        eventSource = EventSources.createFactory(buildClient(request.url.host)).newEventSource(
             request,
             object : EventSourceListener() {
                 override fun onOpen(eventSource: EventSource, response: Response) {

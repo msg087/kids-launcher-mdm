@@ -2,6 +2,10 @@ package com.kidslauncher.mdm.server
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -14,6 +18,7 @@ import com.kidslauncher.mdm.preferences.LauncherPreferences
 import kotlinx.serialization.decodeFromString
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,7 +72,24 @@ private const val MTU = 32767
  * public DoT resolver and the real response relayed back.
  */
 class KidVpnService : VpnService() {
-    private var pfd: ParcelFileDescriptor? = null
+    @Volatile private var uplink: Network? = null
+    private val uplinkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { uplink = network }
+        override fun onLost(network: Network) {
+            if (uplink == network) uplink = null
+        }
+    }
+    private var watchingUplink = false
+    @Volatile private var pfd: ParcelFileDescriptor? = null
+    @Volatile private var lastForward: Pair<ParcelFileDescriptor, String>? = null
+    private var nextWarningAt = 0L
+
+    @Synchronized private fun warnLimited(message: String, error: Exception? = null) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < nextWarningAt) return
+        nextWarningAt = now + 60_000
+        Log.w(LOG_TAG, message, error)
+    }
     private val scope = CoroutineScope(Dispatchers.IO + Job())
     // DoT forwarding waits up to five seconds. Without a cap, a packet burst
     // could retain one coroutine and packet copy per request until the process
@@ -80,6 +102,18 @@ class KidVpnService : VpnService() {
         // Must be the first thing this service does, unconditionally - see CommandListenerService's
         // own established gotcha for this same API-34 requirement (this is also a Service).
         startForeground(VPN_FILTER_NOTIFICATION_ID, buildNotification())
+        // Observe Android's preferred physical network without requesting or binding one.
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        try {
+            getSystemService(ConnectivityManager::class.java)
+                .registerBestMatchingNetworkCallback(request, uplinkCallback, mainHandler)
+            watchingUplink = true
+        } catch (e: RuntimeException) {
+            Log.w(LOG_TAG, "Management DNS will use the system resolver", e)
+        }
         instance = this
         DnsFilterEngine.loadFromDisk(applicationContext)
         if (LauncherPreferences.mdm().vpnFilterEnabled()) startVpn()
@@ -217,12 +251,12 @@ class KidVpnService : VpnService() {
             scope.launch {
                 if (inFlight.tryAcquire()) {
                     try {
-                        handlePacket(packetData, output, writeLock)
+                        handlePacket(fd, packetData, output, writeLock)
                     } finally {
                         inFlight.release()
                     }
                 } else {
-                    Log.w(LOG_TAG, "Dropping DNS packet: in-flight limit reached")
+                    warnLimited("Dropping DNS packet: in-flight limit reached")
                 }
             }
         }
@@ -244,7 +278,7 @@ class KidVpnService : VpnService() {
         }
     }
 
-    private fun handlePacket(data: ByteArray, output: FileOutputStream, writeLock: Any) {
+    private fun handlePacket(fd: ParcelFileDescriptor, data: ByteArray, output: FileOutputStream, writeLock: Any) {
         try {
             // This narrow packet path intentionally supports IPv4 UDP/53 only.
             // TCP fallback and IPv6 are not intercepted by this service and must
@@ -268,12 +302,28 @@ class KidVpnService : VpnService() {
                 buildBlockedResponse(message)
             } else {
                 val upstream = LauncherPreferences.mdm().dnsUpstreamProvider() ?: "cloudflare"
-                DnsFilterEngine.resolveUpstream(query, upstream, ::protect)
+                if (pfd !== fd || instance !== this) return
+                try {
+                    DnsFilterEngine.resolveUpstream(query, upstream) { socket ->
+                        if (pfd !== fd || instance !== this) throw IOException("VPN tunnel replaced")
+                        if (protect(socket)) true else {
+                            // Query authorization only on failure; never launch a consent dialog.
+                            if (VpnService.prepare(this) != null) throw IOException("VPN authorization unavailable")
+                            false
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (pfd === fd) {
+                        lastForward = fd to "forward_failed"
+                        warnLimited("DNS forwarding to $upstream failed", e)
+                    }
+                    return
+                }
             }
-            if (responseBytes == null) return
             val upstreamResponse = try {
                 Message(responseBytes)
             } catch (_: Exception) {
+                if (category == null && pfd === fd) lastForward = fd to "forward_failed"
                 return
             }
             // Never reflect an unrelated/spoofed upstream packet back into the
@@ -281,14 +331,19 @@ class KidVpnService : VpnService() {
             if (upstreamResponse.header.id != message.header.id ||
                 upstreamResponse.question?.name != question.name ||
                 upstreamResponse.question?.type != question.type
-            ) return
+            ) {
+                if (category == null && pfd === fd) lastForward = fd to "forward_failed"
+                return
+            }
 
             val responsePacket = buildResponsePacket(ipPacket, udpPacket, responseBytes)
             synchronized(writeLock) {
+                if (pfd !== fd) return
                 output.write(responsePacket.rawData)
+                if (category == null) lastForward = fd to "forwarded"
             }
         } catch (e: Exception) {
-            Log.w(LOG_TAG, "Failed to handle a DNS packet", e)
+            warnLimited("Failed to handle a DNS packet", e)
         }
     }
 
@@ -352,6 +407,7 @@ class KidVpnService : VpnService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        if (watchingUplink) getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(uplinkCallback)
         stopSelfCleanly()
         super.onDestroy()
     }
@@ -372,6 +428,21 @@ class KidVpnService : VpnService() {
          * [AppEnforcer.apply] runs on. */
         @Volatile
         private var instance: KidVpnService? = null
+
+        internal fun forwardingStatus(): String {
+            val service = instance ?: return "no_tunnel"
+            val tunnel = service.pfd ?: return "no_tunnel"
+            return service.lastForward?.takeIf { it.first === tunnel }?.second ?: "not_observed"
+        }
+
+        internal fun managementDnsNetwork(): Network? {
+            val service = instance ?: return null
+            val manager = service.getSystemService(ConnectivityManager::class.java)
+            val active = manager.getNetworkCapabilities(manager.activeNetwork) ?: return null
+            if (!active.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                active.ownerUid != android.os.Process.myUid()) return null
+            return service.uplink
+        }
 
         private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 

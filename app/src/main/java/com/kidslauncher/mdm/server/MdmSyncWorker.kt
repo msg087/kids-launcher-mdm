@@ -183,6 +183,7 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
                 launcherPolicyV2 = true,
                 appVersion = BuildConfig.VERSION_NAME,
                 appVersionCode = BuildConfig.VERSION_CODE,
+                dnsForwardingStatus = KidVpnService.forwardingStatus(),
                 offlineOverrideUsed = mdm.offlineOverrideUsedPendingReport(),
                 // A status heartbeat is still useful to the coordinator during setup, but a
                 // location read can turn on Android's visible privacy indicator. Keep the wizard

@@ -5,6 +5,19 @@ import org.junit.Test
 import java.security.SecureRandom
 
 class SetupLifecycleTest {
+    @Test fun `temporary setup outages stay protected and are distinct from parent actions`() {
+        val operation = SetupLifecycle.bootstrap("https://mdm.example.test", "abcdefgh", "", 1)!!
+        for (code in listOf("policy_dns_failed", "policy_request_timeout", "policy_http_503")) {
+            val readiness = SetupLifecycle.failed(operation, "initial_policy_unavailable", code).readiness()
+            assertTrue(readiness.waitingForServer)
+            assertTrue(readiness.retryable)
+            assertFalse(readiness.childUsePermitted)
+        }
+        for (code in listOf("policy_http_401", "policy_authority_rejected", "policy_tls_failed")) {
+            assertFalse(SetupLifecycle.failed(operation, "initial_policy_unavailable", code).readiness().waitingForServer)
+        }
+        assertFalse(SetupLifecycle.failed(operation, "bootstrap_expired").readiness().waitingForServer)
+    }
     @Test fun `invalid bootstrap cannot become a setup operation`() {
         assertNull(SetupLifecycle.bootstrap("http://example.test", "short", "", 0))
         assertNull(SetupLifecycle.bootstrap("https://example.test/path", "abcdefgh", "", 0))

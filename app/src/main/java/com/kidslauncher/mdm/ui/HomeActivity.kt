@@ -109,7 +109,11 @@ class HomeActivity : UIObjectActivity() {
     // promptly instead of waiting for the next ~15-minute background sync.
     private val refreshRunnable = object : Runnable {
         override fun run() {
-            if (childUsePermitted) reevaluateLockReasonFromCache(this@HomeActivity)
+            if (childUsePermitted) {
+                reevaluateLockReasonFromCache(this@HomeActivity)
+            } else if (homeResumed && androidSetupComplete(this@HomeActivity)) {
+                refreshSetupReadiness(reconcileIfPending = true)
+            }
             refreshHandler.postDelayed(this, LOCK_REASON_REFRESH_INTERVAL_MS)
         }
     }
@@ -320,7 +324,7 @@ class HomeActivity : UIObjectActivity() {
                         ) refreshSetupReadiness(reconcileIfPending = true)
                     }, 500)
                 }
-                if (reconcileIfPending && !readiness.childUsePermitted && readiness.failedControl != "missing_bootstrap") {
+                if (reconcileIfPending && readiness.retryable) {
                     reconcileProvisioning(this@HomeActivity).invokeOnCompletion {
                         runOnUiThread { if (generation == readinessGeneration) refreshSetupReadiness() }
                     }
@@ -368,13 +372,15 @@ class HomeActivity : UIObjectActivity() {
                 SetupPhase.ENROLLING -> R.string.home_setup_enrolling
                 SetupPhase.FETCHING_INITIAL_POLICY -> R.string.home_setup_fetching_policy
                 SetupPhase.APPLYING_MANDATORY_CONTROLS -> R.string.home_setup_applying_controls
-                SetupPhase.RECOVERY -> R.string.home_setup_recovery
+                SetupPhase.RECOVERY -> if (readiness.waitingForServer) R.string.home_setup_waiting_for_server else R.string.home_setup_recovery
                 SetupPhase.READY -> R.string.home_setup_recovery
             },
         )
         binding.homeSetupDetail.text = readiness.failedControl?.let { failed ->
             when {
                 failed == "server_setup_required" -> getString(R.string.compliance_parent_policy)
+                failed in setOf("enrollment_network", "enrollment_server_error", "initial_policy_unavailable") ->
+                    getString(R.string.home_setup_retry_detail)
                 failed == "policy_connection_failed" -> getString(R.string.home_setup_policy_connection)
                 failed == "policy_dns_failed" -> getString(R.string.home_setup_policy_dns)
                 failed == "policy_tls_failed" -> getString(R.string.home_setup_policy_tls)

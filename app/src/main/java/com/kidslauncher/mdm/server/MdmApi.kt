@@ -27,6 +27,7 @@ import kotlinx.serialization.json.JsonNamingStrategy
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Dns
 import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import retrofit2.Response
@@ -39,6 +40,8 @@ import retrofit2.http.Query
 import retrofit2.http.Streaming
 import retrofit2.http.Url
 import java.io.IOException
+import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 /** Shared JSON config for both Retrofit and the cached-policy preference blob. The server's JSON
@@ -175,7 +178,7 @@ fun createMdmApi(baseUrl: String, token: String? = null): MdmApi {
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
 
-    TsnetClient.proxy()?.let { clientBuilder.proxy(it) }
+    clientBuilder.configureManagementTransport(origin.host)
 
     clientBuilder.addInterceptor { chain ->
         val request = chain.request()
@@ -198,4 +201,29 @@ fun createMdmApi(baseUrl: String, token: String? = null): MdmApi {
         .addConverterFactory(ServerJson.asConverterFactory("application/json".toMediaType()))
         .build()
         .create(MdmApi::class.java)
+}
+
+internal fun OkHttpClient.Builder.configureManagementTransport(host: String) {
+    val proxy = TsnetClient.proxy()
+    if (proxy != null) proxy(proxy)
+    else dns(ManagementDns(host) { name -> KidVpnService.managementDnsNetwork()?.getAllByName(name)?.toList() })
+}
+
+/** Only the configured management origin may use the uplink's resolver. TLS still verifies
+ * the original hostname. Never route a private tailnet name through the uplink explicitly. */
+internal class ManagementDns(
+    private val host: String,
+    private val system: Dns = Dns.SYSTEM,
+    private val uplinkLookup: (String) -> List<InetAddress>?,
+) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        if (hostname.equals(host, ignoreCase = true) && !hostname.endsWith(".ts.net", ignoreCase = true)) {
+            try {
+                uplinkLookup(hostname)?.takeIf { it.isNotEmpty() }?.let { return it }
+            } catch (_: UnknownHostException) {
+                // The network may have disappeared since Android's last callback.
+            }
+        }
+        return system.lookup(hostname)
+    }
 }
