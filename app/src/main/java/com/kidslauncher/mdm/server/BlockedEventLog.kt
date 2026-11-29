@@ -112,9 +112,9 @@ object BlockedEventLog {
         submitted: Set<String>,
         accepted: Set<String>,
         rejected: List<RejectedParentEvent>,
-    ) = synchronized(lock) {
-        if (reconcileAuthorityLocked(context) != identity) return
-        val state = loadState(context) ?: return
+    ): Boolean = synchronized(lock) {
+        if (reconcileAuthorityLocked(context) != identity) return@synchronized false
+        val state = loadState(context) ?: return@synchronized false
         val acceptedHere = accepted.intersect(submitted)
         val permanent = rejected.filter { !it.retryable && it.eventId in submitted }.associateBy { it.eventId }
         val moved = state.active.filter { it.eventId in permanent && it.matches(identity) }.map {

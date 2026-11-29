@@ -47,7 +47,6 @@ private object SetupStore {
     @Synchronized
     fun read(context: Context): SetupOperation? = try {
         val file = setupFile(context)
-        if (!file.baseFile.exists()) return null
         val value = JSONObject(file.readFully().toString(Charsets.UTF_8))
         SetupOperation(
             serverUrl = value.getString("server_url"),
@@ -66,6 +65,8 @@ private object SetupStore {
             policyRevision = value.takeIf { it.has("policy_revision") }?.getLong("policy_revision"),
             mandatoryControl = value.optString("mandatory_control").ifBlank { null },
         )
+    } catch (_: java.io.FileNotFoundException) {
+        null
     } catch (_: Exception) {
         SetupDiagnostics.record(context, "setup_state_unreadable")
         null

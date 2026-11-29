@@ -20,6 +20,7 @@ import androidx.core.view.isVisible
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.kidslauncher.mdm.Application
+import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.databinding.ActivityHomeBinding
 import com.kidslauncher.mdm.isUserUnlocked
 import com.kidslauncher.mdm.server.LockReason

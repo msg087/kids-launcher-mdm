@@ -265,10 +265,10 @@ private suspend fun performDeferredMdmWork(context: Context, work: DeferredMdmWo
     if (currentInstallAuthorityIdentity(context, work.authority.canonicalServer) != work.authority) return
     // Parent evidence is latency-sensitive and must not sit behind APK transfers.
     reportParentEvents(context, work.authority)
-    val api = currentApiForAuthority(context, work.authority) ?: return
+    val api = currentApiForAuthority(context, work.authority)?.api ?: return
     DnsFilterEngine.refreshIfNeeded(context, api, work.policy.dnsFilterVersion)
     if (currentInstallAuthorityIdentity(context, work.authority.canonicalServer) != work.authority) return
-    checkForTrackedAppUpdates(context, api)
+    checkForTrackedAppUpdates(context, api, work.authority)
 }
 
 private data class AuthorizedMdmApi(val api: MdmApi, val serverUrl: String)
@@ -470,7 +470,7 @@ private const val INSTALL_ATTEMPT_TIMEOUT_MS = 10 * 60 * 1000L
 // lastFailedTag short of the upstream release itself changing).
 private const val FAILED_RETRY_BACKOFF_MS = 60 * 60 * 1000L
 
-private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi) {
+private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, authority: InstallAuthorityIdentity) {
     val updates = try {
         api.getTrackedAppUpdates().body() ?: return
     } catch (e: Exception) {
@@ -618,7 +618,7 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi) {
             when (val result = AppInstaller.installSilently(
                 context, apkFiles, key, update.name, update.isLauncher, update.releaseTag, verifiedRelease,
                 CurrentAssignmentAuthorization(api, update.id, verifiedRelease) {
-                    currentInstallAuthorityIdentity(context, serverUrl)
+                    currentInstallAuthorityIdentity(context, authority.canonicalServer)?.takeIf { it == authority }
                 },
             )) {
                 is InstallStartResult.Committing, is InstallStartResult.UnknownCommitted -> Unit
