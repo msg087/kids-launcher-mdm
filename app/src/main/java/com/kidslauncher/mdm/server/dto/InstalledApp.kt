@@ -17,4 +17,5 @@ data class InstalledApp(
      * in the phone's setup) - Android shows it nowhere, and [AppEnforcer] restores it if the parent
      * allows it. Server v0.27.0+ labels these. */
     val installed: Boolean = true,
+    val runtimePermissions: List<String>? = null,
 )

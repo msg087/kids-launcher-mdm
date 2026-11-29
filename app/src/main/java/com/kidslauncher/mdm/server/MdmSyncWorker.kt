@@ -590,6 +590,7 @@ private suspend fun copyWithProgressReports(
  */
 private fun collectInstalledApps(context: Context): List<InstalledApp> {
     val pm = context.packageManager
+    val dangerous = mutableMapOf<String, Boolean>()
     return controllablePackages(context)
         .filter { it != context.packageName }
         .mapNotNull { packageName ->
@@ -598,12 +599,23 @@ private fun collectInstalledApps(context: Context): List<InstalledApp> {
                 // throws NameNotFoundException for a hidden package just like it gets silently
                 // excluded from getInstalledApplications(0), which would otherwise drop any
                 // currently-unchecked app right back out of this report.
-                val info = pm.getApplicationInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+                val pkg = pm.getPackageInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.GET_PERMISSIONS)
+                val info = pkg.applicationInfo ?: return@mapNotNull null
                 InstalledApp(
                     packageName = packageName,
                     label = pm.getApplicationLabel(info).toString(),
                     preinstalled = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
                     installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0,
+                    runtimePermissions = pkg.requestedPermissions.orEmpty().filter { permission ->
+                        dangerous.getOrPut(permission) {
+                            try {
+                                pm.getPermissionInfo(permission, 0).protection ==
+                                    android.content.pm.PermissionInfo.PROTECTION_DANGEROUS
+                            } catch (_: PackageManager.NameNotFoundException) {
+                                false
+                            }
+                        }
+                    },
                 )
             } catch (e: PackageManager.NameNotFoundException) {
                 null

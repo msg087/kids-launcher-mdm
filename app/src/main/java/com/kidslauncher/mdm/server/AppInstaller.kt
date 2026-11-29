@@ -3,7 +3,9 @@ package com.kidslauncher.mdm.server
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import java.io.File
@@ -111,6 +113,9 @@ object AppInstaller {
      * client-side acknowledgement. Uninstalling an already-absent package fails harmlessly. */
     fun uninstallSilently(context: Context, packageName: String) {
         try {
+            if (packageName == context.packageName || packageName in bootExemptPackages(context)) return
+            val app = context.packageManager.getApplicationInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+            if (app.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0) return
             val resultIntent = Intent(context, AppUninstallReceiver::class.java)
                 .setAction(APP_UNINSTALL_ACTION)
                 .putExtra(APP_UNINSTALL_PACKAGE_NAME_EXTRA, packageName)
