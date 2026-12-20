@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- App groups (AppGroups.kt) count each group's daily screen time from Android's usage
          events. This is an app-op permission a Device Owner can't grant itself, so declaring it
          only makes the app appear under Settings > Usage access; a parent allows it once from

@@ -320,7 +320,8 @@ object LocateCommands {
             ).forEach { stream ->
                 restoredStreams[stream] = audioManager.getStreamVolume(stream)
                 try {
-                    audioManager.setStreamVolume(stream, audioManager.getStreamMaxVolume(stream), 0)
+                    if (stream == AudioManager.STREAM_MUSIC) MediaVolume.evaluate(context, requested = 100)
+                    else audioManager.setStreamVolume(stream, audioManager.getStreamMaxVolume(stream), 0)
                 } catch (e: Exception) {
                     // Some streams (e.g. STREAM_RING on a device with no telephony) can reject
                     // this - never let one failing stream block the others.
@@ -385,7 +386,8 @@ object LocateCommands {
         val streams = if (restoredStreams.isEmpty()) persisted?.streams.orEmpty() else restoredStreams
         streams.forEach { (stream, volume) ->
             try {
-                audioManager.setStreamVolume(stream, volume, 0)
+                if (stream == AudioManager.STREAM_MUSIC) MediaVolume.evaluate(context, restoreIndex = volume)
+                else audioManager.setStreamVolume(stream, volume, 0)
             } catch (e: Exception) {
                 // Best-effort restore - harmless if it fails.
             }

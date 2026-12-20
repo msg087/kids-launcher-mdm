@@ -104,6 +104,9 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
     val freshPolicy = fetchedPolicy?.takeIf { acceptFetchedPolicy(it) }
     if (fetchedPolicy != null && freshPolicy == null) policyFailure("policy_authority_rejected")
     if (freshPolicy != null) {
+        BootState.prefs(context).edit().putInt("speakerMax", freshPolicy.speakerMax)
+            .putInt("wiredMax", freshPolicy.wiredMax).putInt("bluetoothMax", freshPolicy.bluetoothMax).apply()
+        MediaVolume.evaluate(context)
         // Real server contact just succeeded - the offline override's whole job (bridging the gap
         // until the device can hear from the server again) is done, so let real policy reassert
         // immediately rather than waiting out the rest of its time window.
@@ -175,8 +178,12 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
 
     // Best-effort - a failed report must never affect the lock decision above.
     try {
+        val volume = MediaVolume.evaluate(context)
         val response = api.sendStatus(
             StatusReportRequest(
+                mediaVolume = volume.percent,
+                mediaOutput = volume.output,
+                volumeEnforcement = volume.status,
                 lockReason = reason.name,
                 kioskEngaged = observedLockTaskMode in setOf("locked", "pinned"),
                 installedApps = collectInstalledApps(context),
@@ -414,7 +421,7 @@ internal suspend fun dispatchPendingCommand(
         "stop_ring" -> { LocateCommands.stopRingAndRestore(context); true to "stopped" }
         "lock" -> LocateCommands.lock(dpm, admin).let { it to if (it) "locked" else "failed to lock" }
         "locate" -> true to "attached to next report"
-        else -> false to "unsupported command"
+        else -> MediaVolume.command(context, pending.command)
     }
     CommandLedger.put(
         context,

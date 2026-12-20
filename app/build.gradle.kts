@@ -37,8 +37,8 @@ android {
         applicationId = "com.kidslauncher.mdm"
         minSdk = 34
         targetSdk = 36
-        versionCode = 157
-        versionName = "0.59.11"
+        versionCode = 158
+        versionName = "0.59.12"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

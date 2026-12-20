@@ -39,6 +39,19 @@
             android:text="@string/find_apps_requests" />
     </RadioGroup>
 
+    <HorizontalScrollView
+        android:id="@+id/discover_collections"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:scrollbars="none"
+        android:visibility="gone">
+        <LinearLayout
+            android:id="@+id/discover_topics"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

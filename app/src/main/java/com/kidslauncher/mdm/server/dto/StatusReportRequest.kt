@@ -6,6 +6,9 @@ import kotlinx.serialization.Serializable
  * the local lock decision, only the admin site's visibility into it. */
 @Serializable
 data class StatusReportRequest(
+    val mediaVolume: Int? = null,
+    val mediaOutput: String? = null,
+    val volumeEnforcement: String? = null,
     val lockReason: String,
     val kioskEngaged: Boolean,
     val installedApps: List<InstalledApp>? = null,

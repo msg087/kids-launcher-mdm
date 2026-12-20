@@ -42,6 +42,9 @@ import kotlinx.serialization.Serializable
  */
 @Serializable
 data class PolicyResponse(
+    val speakerMax: Int = 100,
+    val wiredMax: Int = 100,
+    val bluetoothMax: Int = 100,
     /** Enrollment-generation authority from server Prompt 02; changes require identity reconciliation. */
     val policyEpoch: String? = null,
     /** Durable server authority; stale revisions are rejected before replacing the local cache. */

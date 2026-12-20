@@ -151,6 +151,8 @@ class CommandListenerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private lateinit var mediaVolumeMonitor: MediaVolumeMonitor
+
     override fun onCreate() {
         super.onCreate()
         // Must be called promptly after a startForegroundService() launch, before anything else -
@@ -159,6 +161,8 @@ class CommandListenerService : Service() {
         // retrying rather than needing this to wait for that state first.
         startForeground(COMMAND_LISTENER_NOTIFICATION_ID, buildNotification())
         LocateCommands.restoreInterruptedRing(applicationContext)
+        mediaVolumeMonitor = MediaVolumeMonitor(this)
+        mediaVolumeMonitor.start()
         lockedMode = !launcherPreferencesReady
         try {
             (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
@@ -215,6 +219,7 @@ class CommandListenerService : Service() {
     }
 
     override fun onDestroy() {
+        mediaVolumeMonitor.stop()
         stopped = true
         handler.removeCallbacksAndMessages(null)
         try {

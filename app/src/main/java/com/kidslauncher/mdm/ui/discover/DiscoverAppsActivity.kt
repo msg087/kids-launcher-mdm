@@ -44,12 +44,25 @@ class DiscoverAppsActivity : AppCompatActivity() {
     private var displayedResults: List<DiscoverApp> = emptyList()
     private var displayedOffline = false
     private var actionInFlightPackage: String? = null
+    private var topic = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityDiscoverAppsBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        for ((id, label) in listOf("" to "Featured", "learning" to "Learning", "games" to "Games & puzzles",
+            "creative" to "Art & music", "reading" to "Reading")) {
+            binding.discoverTopics.addView(android.widget.Button(this).apply {
+                tag = id
+                text = label
+                isAllCaps = false
+                setOnClickListener {
+                    topic = id
+                    if (!binding.discoverQuery.text.isNullOrEmpty()) binding.discoverQuery.text.clear() else search()
+                }
+            })
+        }
         binding.discoverSearch.setOnClickListener { search() }
         binding.discoverQuery.setOnEditorActionListener { _: TextView, actionId, event ->
             if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH ||
@@ -63,18 +76,18 @@ class DiscoverAppsActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                // Never leave results for an old query tappable. Clearing catalog search returns to
-                // the server-browsable family catalog; clearing Play never sends an empty query.
+                // Clearing text returns to the selected collection or the family catalog.
                 invalidateDisplayedResults()
-                if (s.isNullOrBlank() && source() == SOURCE_CATALOG) search()
+                if (s.isNullOrBlank() && source() != SOURCE_REQUESTS) search()
             }
         })
         binding.discoverSource.setOnCheckedChangeListener { _, _ ->
             invalidateDisplayedResults()
             val history = source() == SOURCE_REQUESTS
+            binding.discoverCollections.isVisible = binding.discoverPlay.isChecked
             binding.discoverQuery.isVisible = !history
             binding.discoverSearch.setText(if (history) R.string.find_apps_refresh else R.string.find_apps_search)
-            search() // Catalog supports blank browsing; Play's blank case is handled locally.
+            search()
         }
 
         (application as Application).apps.observe(this) {
@@ -93,27 +106,33 @@ class DiscoverAppsActivity : AppCompatActivity() {
 
     private fun source(): String = when (binding.discoverSource.checkedRadioButtonId) {
         R.id.discover_requests -> SOURCE_REQUESTS
-        R.id.discover_play -> SOURCE_PLAY
+        R.id.discover_play -> if (binding.discoverQuery.text.isNullOrBlank()) "collection" else SOURCE_PLAY
         else -> SOURCE_CATALOG
     }
 
-    private fun currentQuery() = if (source() == SOURCE_REQUESTS) "" else binding.discoverQuery.text.toString().trim()
+    private fun currentQuery() = when (source()) {
+        SOURCE_REQUESTS -> ""
+        "collection" -> topic
+        else -> binding.discoverQuery.text.toString().trim()
+    }
 
     private fun search() = search(currentQuery(), source())
 
     private fun search(query: String, requestedSource: String) {
+        if (requestedSource == "collection") {
+            val topics = binding.discoverTopics
+            for (i in 0 until topics.childCount) {
+                val chip = topics.getChildAt(i) as android.widget.Button
+                chip.isSelected = chip.tag == topic
+                chip.setTypeface(null, if (chip.isSelected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+            }
+        }
         val generation = ++requestGeneration
         displayedResults = emptyList()
         displayedOffline = false
         binding.discoverResults.removeAllViews()
         showMessage(null)
 
-        // Google Play does not accept a blank query. Catalog does: blank is the family catalogue.
-        if (requestedSource == SOURCE_PLAY && query.isBlank()) {
-            binding.discoverSearch.isEnabled = true
-            showMessage(getString(R.string.find_apps_play_query_required))
-            return
-        }
         binding.discoverSearch.isEnabled = false
 
         lifecycleScope.launch {
@@ -167,6 +186,13 @@ class DiscoverAppsActivity : AppCompatActivity() {
     private fun addResult(result: DiscoverApp, offline: Boolean) {
         val row = ItemDiscoverAppBinding.inflate(layoutInflater, binding.discoverResults, false)
         row.discoverAppTitle.text = result.title
+        row.discoverBadge.text = result.title.trim().take(1).uppercase(Locale.getDefault())
+        val icon = try { packageManager.getApplicationIcon(result.packageName) }
+            catch (_: android.content.pm.PackageManager.NameNotFoundException) { null }
+        if (icon != null) {
+            row.discoverBadge.background = icon
+            row.discoverBadge.text = ""
+        }
         row.discoverAppDeveloper.text =
             if (offline) getString(R.string.find_apps_installed_offline) else result.developer
 
