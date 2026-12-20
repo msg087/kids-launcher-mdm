@@ -330,6 +330,7 @@ object AppEnforcer {
         // An override deliberately opens the device. In contrast, no accepted policy is protected
         // setup: no optional package is authorized until an active/legacy policy arrives.
         val effectivePolicy = if (overrideActive) null else policy
+        AppNetworkPolicy.configure(context, effectivePolicy?.networkRules.orEmpty())
 
         enforceDefaultHome(dpm, admin, context)
 

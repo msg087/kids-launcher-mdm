@@ -181,6 +181,10 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
         val volume = MediaVolume.evaluate(context)
         val response = api.sendStatus(
             StatusReportRequest(
+                networkUsage = try { NetworkMeter.snapshot(context) } catch (e: RuntimeException) {
+                    Log.w(LOG_TAG, "Network usage report unavailable", e)
+                    null
+                },
                 mediaVolume = volume.percent,
                 mediaOutput = volume.output,
                 volumeEnforcement = volume.status,

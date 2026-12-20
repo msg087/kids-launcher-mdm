@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
  * the local lock decision, only the admin site's visibility into it. */
 @Serializable
 data class StatusReportRequest(
+    val networkUsage: NetworkUsage? = null,
     val mediaVolume: Int? = null,
     val mediaOutput: String? = null,
     val volumeEnforcement: String? = null,
@@ -46,3 +47,8 @@ data class StatusReportRequest(
 
 @Serializable
 data class ControlFailure(val control: String, val reason: String)
+
+@Serializable
+data class NetworkUsage(val state: String, val enforcement: String, val bootUp: Long, val bootDown: Long, val apps: List<NetworkCounter>)
+@Serializable
+data class NetworkCounter(val name: String, val up: Long, val down: Long)

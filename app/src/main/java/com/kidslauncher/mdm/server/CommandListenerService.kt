@@ -164,6 +164,7 @@ class CommandListenerService : Service() {
         mediaVolumeMonitor = MediaVolumeMonitor(this)
         mediaVolumeMonitor.start()
         lockedMode = !launcherPreferencesReady
+        AppNetworkPolicy.restore(applicationContext)
         try {
             (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
                 .registerDefaultNetworkCallback(networkCallback)

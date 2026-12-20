@@ -14,6 +14,7 @@ import com.kidslauncher.mdm.apps.AbstractAppInfo.Companion.INVALID_USER
 import com.kidslauncher.mdm.apps.AppInfo
 import com.kidslauncher.mdm.apps.DetailedAppInfo
 import com.kidslauncher.mdm.server.canLaunchChildApp
+import com.kidslauncher.mdm.server.AppNetworkPolicy
 import com.kidslauncher.mdm.ui.list.apps.openSettings
 
 class AppAction(val app: AppInfo) {
@@ -33,7 +34,7 @@ class AppAction(val app: AppInfo) {
             app.getLauncherActivityInfo(context)?.let { app ->
                 Log.i("Launcher", "Starting ${this.app}")
                 try {
-                    launcherApps.startMainActivity(app.componentName, app.user, rect, null)
+                    AppNetworkPolicy.launch(context, packageName) { launcherApps.startMainActivity(app.componentName, app.user, rect, null) }
                 } catch (e: SecurityException) {
                     Log.i("Launcher", "Unable to start ${this.app}: ${e.message}")
                     Toast.makeText(
@@ -50,7 +51,7 @@ class AppAction(val app: AppInfo) {
         context.packageManager.getLaunchIntentForPackage(packageName)?.let {
             it.addCategory(Intent.CATEGORY_LAUNCHER)
             try {
-                context.startActivity(it)
+                AppNetworkPolicy.launch(context, packageName) { context.startActivity(it) }
             } catch (_: ActivityNotFoundException) {
                 return false
             }

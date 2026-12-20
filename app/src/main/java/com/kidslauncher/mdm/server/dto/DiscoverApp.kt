@@ -12,6 +12,8 @@ data class DiscoverApp(
     val title: String,
     val developer: String,
     val action: String,
+    val iconUrl: String? = null,
+    val addedAt: String? = null,
 )
 
 @Serializable

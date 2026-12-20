@@ -42,6 +42,7 @@ import kotlinx.serialization.Serializable
  */
 @Serializable
 data class PolicyResponse(
+    val networkRules: Map<String, Int> = emptyMap(),
     val speakerMax: Int = 100,
     val wiredMax: Int = 100,
     val bluetoothMax: Int = 100,
@@ -90,4 +91,5 @@ data class PermissionPolicy(
     val microphoneDisabled: Boolean = false,
     val defaults: Map<String, String> = emptyMap(),
     val apps: Map<String, Map<String, String>> = emptyMap(),
+    val denyUnlisted: Boolean = false,
 )

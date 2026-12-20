@@ -152,10 +152,18 @@ internal object PermissionPolicyEnforcer {
         val rules = mutableMapOf<String, String>()
         for (packageName in targets) {
             val requested = requestedPermissions(context, packageName)
+            if (policy.denyUnlisted) {
+                for (permission in requested.filter { isDangerous(context, it) }) {
+                    val allowed = policy.apps[packageName]?.get(permission) == "granted"
+                    addRule(rules, packageName, permission, if (allowed) "granted" else "denied", results)
+                }
+                continue
+            }
             for ((permission, state) in policy.defaults) {
                 if (permission in requested) addRule(rules, packageName, permission, state, results)
             }
         }
+        if (policy.denyUnlisted) return rules
         for ((packageName, permissions) in policy.apps) {
             if (packageName !in targets) {
                 if (reportExcludedApps) {

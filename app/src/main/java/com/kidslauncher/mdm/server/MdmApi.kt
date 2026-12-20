@@ -89,6 +89,7 @@ interface MdmApi {
     suspend fun discoverApps(
         @Query("q") query: String,
         @Query("source") source: String,
+        @Query("recent") recent: Boolean = false,
     ): Response<List<DiscoverApp>>
 
     /**

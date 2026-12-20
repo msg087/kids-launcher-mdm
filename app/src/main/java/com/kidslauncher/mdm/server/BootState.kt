@@ -54,6 +54,7 @@ object BootState {
             // A token/origin change is a new authority until enrollment supplies its generation.
             .remove(KEY_ENROLLMENT_GENERATION)
             .remove("speakerMax").remove("wiredMax").remove("bluetoothMax")
+            .remove("networkRules")
             .apply()
     }
 
@@ -81,7 +82,7 @@ object BootState {
     fun recordEnrollmentGeneration(context: Context, generation: String?) {
         if (generation == prefs(context).getString(KEY_ENROLLMENT_GENERATION, null)) return
         prefs(context).edit().putString(KEY_ENROLLMENT_GENERATION, generation)
-            .remove("speakerMax").remove("wiredMax").remove("bluetoothMax").commit()
+            .remove("networkRules").remove("speakerMax").remove("wiredMax").remove("bluetoothMax").commit()
     }
 
     /** Tailnet identity is only a boot prerequisite for a tailnet hostname, never for plain HTTPS. */
