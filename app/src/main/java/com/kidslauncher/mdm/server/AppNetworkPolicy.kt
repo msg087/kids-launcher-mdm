@@ -1,14 +1,15 @@
 package com.kidslauncher.mdm.server
 
 import android.app.AlarmManager
+import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
 import android.app.admin.PreferentialNetworkServiceConfig
 import android.content.ComponentName
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
+import android.content.Intent
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.launcherPreferencesReady
 import com.kidslauncher.mdm.server.dto.EnforcementControlResult
@@ -33,6 +34,11 @@ internal fun networkControlOutcome(desired:Boolean, configured:Boolean, tunnel:B
 }
 
 internal fun requiresNetworkEnforcement(rules:Map<String,Int>):Boolean = rules.values.any { it in 0..1440 }
+internal fun expireNetworkWindows(deadlines: MutableMap<String, Long>, now: Long) {
+    deadlines.entries.removeAll { it.value <= now }
+}
+internal fun replacementGuardCanRelease(ownerPid:Int,currentPid:Int,tunnelCurrent:Boolean,newBoot:Boolean=false):Boolean =
+    ownerPid!=0 && (ownerPid!=currentPid || newBoot) && tunnelCurrent
 
 /** Policy-driven VPN lockdown: denied UIDs are excluded from the DNS tunnel and omitted from
  * lockdown exceptions. Allowed UIDs keep normal split-route traffic and DNS filtering.
@@ -67,9 +73,6 @@ internal object AppNetworkPolicy {
         }
         persistedDeadlineEntries=entries
     }
-    private val handler = Handler(Looper.getMainLooper())
-    private var alarm: AlarmManager.OnAlarmListener? = null
-    private var timer: Runnable? = null
     @Volatile var status = "No rules"
         private set
     @Volatile private var blocked = emptySet<String>()
@@ -100,6 +103,41 @@ internal object AppNetworkPolicy {
         BootState.prefs(context).getLong("networkRecoveryUntil",0)>System.currentTimeMillis()
     fun enabled(context: Context): Boolean = requiresNetworkEnforcement(rules) && !recoveryActive(context)
     fun enforceVpn(context: Context) = apply(context.applicationContext)
+    /** Managed self-updates briefly fail closed instead of letting exempt apps bypass a dead DNS VPN. */
+    @Synchronized fun guardReplacement(context:Context) {
+        if(!LauncherPreferences.mdm().vpnFilterEnabled()) return
+        check(KidVpnService.isTunnelCurrent()) { "Current DNS tunnel required before replacing launcher" }
+        val prefs=BootState.prefs(context)
+        check(prefs.edit().putInt("vpnReplacementPid",Process.myPid()).putInt("vpnReplacementBoot",boot(context)).commit())
+        try {
+            val dpm=context.getSystemService(DevicePolicyManager::class.java)
+            val admin=ComponentName(context,MdmDeviceAdminReceiver::class.java)
+            dpm.setAlwaysOnVpnPackage(admin,context.packageName,true,setOf(context.packageName))
+            check(dpm.isAlwaysOnVpnLockdownEnabled(admin) && dpm.getAlwaysOnVpnPackage(admin)==context.packageName &&
+                dpm.getAlwaysOnVpnLockdownWhitelist(admin)==setOf(context.packageName)) { "Update network guard readback failed" }
+        } catch(e:Exception) {
+            prefs.edit().remove("vpnReplacementPid").putBoolean("ownsVpnFirewall",true).commit()
+            restore(context)
+            throw e
+        }
+    }
+    @Synchronized fun replacementTunnelReady(context:Context) {
+        val pid=BootState.prefs(context).getInt("vpnReplacementPid",0)
+        val newBoot=BootState.prefs(context).getInt("vpnReplacementBoot",-1)!=boot(context)
+        if(replacementGuardCanRelease(pid,Process.myPid(),KidVpnService.isTunnelCurrent(),newBoot)) {
+            BootState.prefs(context).edit().remove("vpnReplacementPid").putBoolean("ownsVpnFirewall",true).commit()
+            restore(context)
+        }
+    }
+    @Synchronized fun abortReplacement(context:Context) {
+        if(BootState.prefs(context).contains("vpnReplacementPid") && recoveryActive(context)) {
+            BootState.prefs(context).edit().remove("vpnReplacementPid").putBoolean("ownsVpnFirewall",true).commit()
+        }
+        if(BootState.prefs(context).contains("vpnReplacementPid")) {
+            BootState.prefs(context).edit().remove("vpnReplacementPid").putBoolean("ownsVpnFirewall",true).commit()
+            restore(context)
+        }
+    }
 
     @Synchronized fun restore(context: Context) {
         val saved = BootState.prefs(context).getString("networkRules", null)
@@ -145,7 +183,12 @@ internal object AppNetworkPolicy {
         }
     }
 
-    @Synchronized private fun apply(context: Context) {
+    @Synchronized private fun apply(context: Context, scheduleExpiry: Boolean = true) {
+        if(BootState.prefs(context).contains("vpnReplacementPid")) {
+            status="Self-update guard: child network blocked until the new DNS tunnel is ready"
+            if(launcherPreferencesReady) KidVpnService.start(context)
+            return
+        }
         failure=null
         val prefs = BootState.prefs(context)
         val owned = prefs.getBoolean("ownsNetworkConfig", false)
@@ -159,7 +202,7 @@ internal object AppNetworkPolicy {
                 prefs.edit().putBoolean("ownsNetworkConfig", false).commit()
             }
             val now = SystemClock.elapsedRealtime()
-            deadlines.entries.removeAll { it.value <= now }
+            expireNetworkWindows(deadlines, now)
             saveDeadlines(context)
             val eligible = if (rules.isEmpty()) emptySet() else controllablePackages(context).toSet() -
                 bootExemptPackages(context) - setOf(context.packageName,SETTINGS_PACKAGE)
@@ -205,19 +248,25 @@ internal object AppNetworkPolicy {
             if (skipped.isNotEmpty()) status += "; excluded: ${skipped.joinToString().take(120)}"
         } catch (e: Exception) { status = "Android rejected routing policy: ${e.javaClass.simpleName}";failure=status }
         val alarms = context.getSystemService(AlarmManager::class.java)
-        alarm?.let { alarms.cancel(it) }
-        timer?.let(handler::removeCallbacks)
+        val expiryIntent=PendingIntent.getBroadcast(context,1210,Intent(context,NetworkExpiryReceiver::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        alarms.cancel(expiryIntent)
         val recovery=BootState.prefs(context).getLong("networkRecoveryUntil",0)
         val recoveryDeadline=if(recovery>System.currentTimeMillis() && recovery!=Long.MAX_VALUE)
             listOf(SystemClock.elapsedRealtime()+(recovery-System.currentTimeMillis())) else emptyList()
-        (deadlines.values+recoveryDeadline).filter { it > SystemClock.elapsedRealtime() }.minOrNull()?.let { expiry ->
-            val task = Runnable { apply(context) }
-            timer = task
-            handler.postDelayed(task, (expiry - SystemClock.elapsedRealtime()).coerceAtLeast(1))
-            alarm = AlarmManager.OnAlarmListener { apply(context) }.also {
-                try { alarms.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, expiry, "app network window", it, handler) }
-                catch (_: SecurityException) { /* foreground timer remains scheduled */ }
+        (deadlines.values+recoveryDeadline).filter { scheduleExpiry && it > SystemClock.elapsedRealtime() }.minOrNull()?.let { expiry ->
+            try {
+                alarms.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,expiry,expiryIntent)
+                Log.i("NetworkExpiry", "Scheduled elapsed=$expiry windows=${deadlines.size}")
+            }
+            catch (_: SecurityException) {
+                // Never leave a timed grant open when its revocation cannot survive process death.
+                deadlines.clear()
+                BootState.prefs(context).edit().remove("networkDeadlineState").commit()
+                apply(context, scheduleExpiry = false)
+                failure="Exact expiry alarms unavailable; timed access refused"
             }
         }
+        Log.i("NetworkExpiry", "Reconciled enabled=${enabled(context)} denied=${blocked.size} windows=${deadlines.size}")
     }
 }

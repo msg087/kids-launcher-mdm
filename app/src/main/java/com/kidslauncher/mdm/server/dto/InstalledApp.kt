@@ -18,4 +18,7 @@ data class InstalledApp(
      * allows it. Server v0.27.0+ labels these. */
     val installed: Boolean = true,
     val runtimePermissions: List<String>? = null,
+    val accessClass: String? = null,
+    val observedHidden: Boolean? = null,
+    val observedSuspended: Boolean? = null,
 )

@@ -17,12 +17,16 @@ internal data class PolicyAccessDecision(
     val parentMaintenance: Boolean = false,
 ) {
     fun allows(packageName: String): Boolean =
-        (parentMaintenance || packageName != SETTINGS_PACKAGE) && (unrestricted || packageName in allowedPackages)
+        (parentMaintenance || packageName !in PARENT_ONLY_PACKAGES) && (unrestricted || packageName in allowedPackages)
 
     fun requiresManagedHome(kioskDesired: Boolean) = kioskDesired && !unrestricted && !protectedSetup
 
     companion object {
         fun from(policy: PolicyResponse?): PolicyAccessDecision {
+            if (ParentGoogleSetup.isActive()) return PolicyAccessDecision(
+                protectedSetup=false, unrestricted=false,
+                allowedPackages=setOf(SETTINGS_PACKAGE,"com.google.android.gms"), parentMaintenance=true,
+            )
             if (policy == null) return PolicyAccessDecision(
                 protectedSetup = true,
                 unrestricted = false,
@@ -38,12 +42,12 @@ internal data class PolicyAccessDecision(
             if (policy.appAccessMode == null) return PolicyAccessDecision(
                 protectedSetup = false,
                 unrestricted = policy.allowlist.isNullOrEmpty(),
-                allowedPackages = policy.allowlist.orEmpty().toSet() - SETTINGS_PACKAGE,
+                allowedPackages = policy.allowlist.orEmpty().toSet() - PARENT_ONLY_PACKAGES,
             )
             return PolicyAccessDecision(
                 protectedSetup = false,
                 unrestricted = policy.appAccessMode == POLICY_ACCESS_UNRESTRICTED,
-                allowedPackages = policy.allowlist.orEmpty().toSet() - SETTINGS_PACKAGE,
+                allowedPackages = policy.allowlist.orEmpty().toSet() - PARENT_ONLY_PACKAGES,
             )
         }
     }
@@ -51,3 +55,11 @@ internal data class PolicyAccessDecision(
 
 internal const val POLICY_ACCESS_ALLOWLIST = "allowlist"
 internal const val POLICY_ACCESS_UNRESTRICTED = "unrestricted"
+internal val PARENT_ONLY_PACKAGES = setOf(
+    SETTINGS_PACKAGE, "com.android.vending", "com.google.android.gms", "com.google.android.gsf",
+)
+
+/** Suspension is not a promise that licensing services work. */
+internal fun hideUnapprovedPackage(packageName: String): Boolean = packageName != "com.android.vending"
+internal fun suspendForChildAccess(packageName:String, approved:Boolean, compatibility:Boolean, groupBlocked:Boolean):Boolean =
+    groupBlocked || (!approved && !(packageName=="com.android.vending" && compatibility))

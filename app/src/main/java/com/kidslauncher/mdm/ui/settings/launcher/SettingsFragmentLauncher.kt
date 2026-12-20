@@ -182,6 +182,14 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
                 .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION))
             true
         }
+        findPreference<Preference>("settings_mdm_google_device_setup")?.setOnPreferenceClickListener {
+            val settings=activity as? SettingsActivity
+            if(settings?.hasParentAuthorization()==true) {
+                startActivity(Intent(requireContext(),com.kidslauncher.mdm.ui.GoogleAccountSetupActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION))
+            }
+            true
+        }
 
         findPreference<Preference>("settings_mdm_usage_access")?.setOnPreferenceClickListener {
             openUsageAccessSettings(requireContext())

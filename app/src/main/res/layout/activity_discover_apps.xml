@@ -3,46 +3,49 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:padding="16dp"
+    android:background="?android:attr/colorBackground">
 
     <TextView
         android:id="@+id/discover_title"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="@string/find_apps_title"
+        android:text="@string/discover_product_title"
         android:textAppearance="@style/TextAppearance.Widget.AppCompat.Toolbar.Title"
         android:textSize="30sp" />
 
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="@string/find_apps_store_intro" />
+        android:layout_marginTop="4dp"
+        android:text="@string/discover_product_intro" />
 
-    <RadioGroup
-        android:id="@+id/discover_source"
-        android:layout_width="wrap_content"
+    <HorizontalScrollView
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"
-        android:orientation="horizontal">
-
-        <RadioButton
+        android:scrollbars="none"><LinearLayout
+        android:layout_width="wrap_content" android:layout_height="wrap_content" android:orientation="horizontal">
+        <Button
             android:id="@+id/discover_catalog"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:checked="true"
-            android:text="@string/find_apps_catalog" />
+            android:background="@drawable/discover_tab" android:textColor="@android:color/white"
+            android:text="@string/discover_product_catalog" />
 
-        <RadioButton
+        <Button
             android:id="@+id/discover_play"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/find_apps_play" />
-        <RadioButton
+            android:layout_marginStart="8dp" android:background="@drawable/discover_tab" android:textColor="@android:color/white"
+            android:text="@string/discover_product_play" />
+        <Button
             android:id="@+id/discover_requests"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/find_apps_requests" />
-    </RadioGroup>
+            android:layout_marginStart="8dp" android:background="@drawable/discover_tab" android:textColor="@android:color/white"
+            android:text="@string/discover_product_history" />
+        </LinearLayout></HorizontalScrollView>
 
     <HorizontalScrollView
         android:id="@+id/discover_collections"
@@ -67,6 +70,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
+            android:background="@drawable/discover_search"
             android:hint="@string/find_apps_search_hint"
             android:imeOptions="actionSearch"
             android:inputType="text" />
@@ -75,6 +79,7 @@
             android:id="@+id/discover_search"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:contentDescription="@string/find_apps_search"
             android:text="@string/find_apps_search" />
     </LinearLayout>
 
@@ -104,14 +109,11 @@
         android:layout_marginTop="12dp"
         android:visibility="gone" />
 
-    <ScrollView
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/discover_results"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1">
-        <GridLayout
-            android:id="@+id/discover_results"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal" />
-    </ScrollView>
+        android:layout_weight="1"
+        android:clipToPadding="false"
+        android:paddingBottom="16dp" />
 </LinearLayout>

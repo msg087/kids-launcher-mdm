@@ -1,0 +1,31 @@
+<resources>
+    <string name="home_product_theme">Theme</string>
+    <string name="home_product_title">My tablet</string>
+    <string name="home_product_subtitle">Touch and hold an app to move it</string>
+    <string name="home_product_layout">Layout</string>
+    <string name="home_product_accent">Accent color</string>
+    <string name="home_product_icon_size">Icon size</string>
+    <string name="home_product_grid_columns">Apps across</string>
+    <string name="home_product_photo">Choose a photo</string>
+    <string name="home_product_photo_clear">Remove photo</string>
+    <string name="home_product_photo_unavailable">That photo is no longer available. Choose it again to use it here.</string>
+    <string name="home_product_photo_picker_unavailable">Photo picker is unavailable while this tablet is restricted. Try again later.</string>
+    <string name="home_product_small">Small</string>
+    <string name="home_product_medium">Medium</string>
+    <string name="home_product_large">Large</string>
+    <string name="home_product_auto">Auto</string>
+    <string name="home_product_two">2</string>
+    <string name="home_product_three">3</string>
+    <string name="home_product_four">4</string>
+    <string name="home_product_five">5</string>
+    <string name="home_product_accent_blue">Blue</string>
+    <string name="home_product_accent_green">Green</string>
+    <string name="home_product_accent_purple">Purple</string>
+    <string name="home_product_accent_orange">Orange</string>
+    <string name="home_product_preview_photo">Preview photo</string>
+    <string name="home_product_focus_hint">Tap the photo to move the focus: %1$s</string>
+    <string name="home_product_use_photo">Use photo</string>
+    <string name="home_product_focus_left">Left</string>
+    <string name="home_product_focus_center">Center</string>
+    <string name="home_product_focus_right">Right</string>
+</resources>

@@ -78,14 +78,29 @@ internal fun controllablePackages(context: Context): List<String> {
         .toSet()
 
     val bootExempt = bootExemptPackages(context)
+    val serviceDependencies = protectedServicePackages(context)
     return pm.getInstalledApplications(PackageManager.MATCH_UNINSTALLED_PACKAGES)
         .filter { info ->
             (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
                 info.packageName in launchablePackages
         }
         .map { it.packageName }
-        .filter { it !in bootExempt }
+        .filter { it !in bootExempt && it !in serviceDependencies }
         .distinct()
+}
+
+/** Exempt only enabled service providers, never every system application. */
+internal fun protectedServicePackages(context: Context): Set<String> {
+    val keyboards = runCatching {
+        context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+            .enabledInputMethodList.map { it.packageName }
+    }.getOrDefault(emptyList())
+    val accessibility = runCatching {
+        context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+            .getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            .map { it.resolveInfo.serviceInfo.packageName }
+    }.getOrDefault(emptyList())
+    return (keyboards + accessibility + listOf("com.google.android.gms", "com.google.android.gsf")).toSet()
 }
 
 /**
@@ -133,7 +148,7 @@ private fun ownHomeIsDirectBootAware(context: Context): Boolean = try {
     false
 }
 
-/** Google Play Store - paused rather than hidden when not allowed, see [AppEnforcer.applyPackageStates]. */
+/** Foreground blocking is independent from licensing compatibility. */
 private const val PLAY_STORE_PACKAGE = "com.android.vending"
 
 /** Hard backstop for [homeProviderPackages] - hosts AOSP's `FallbackHome`. */
@@ -322,6 +337,24 @@ object AppEnforcer {
         }
         val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
 
+        // Heal dependencies hidden by older policy without approving their foreground UI.
+        for (pkg in protectedServicePackages(context)) {
+            try {
+                val info = context.packageManager.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+                if(info.flags and ApplicationInfo.FLAG_INSTALLED == 0) continue
+                val restored = !dpm.isApplicationHidden(admin,pkg) || dpm.setApplicationHidden(admin, pkg, false)
+                val refused = if(context.packageManager.isPackageSuspended(pkg))
+                    dpm.setPackagesSuspended(admin, arrayOf(pkg), false) else emptyArray()
+                val normal = !dpm.isApplicationHidden(admin,pkg) && !context.packageManager.isPackageSuspended(pkg)
+                recordControl(EnforcementControlResult("protected_service",pkg,
+                    if(restored && refused.isEmpty() && normal) "applied" else "refused",
+                    observed = "hidden=${dpm.isApplicationHidden(admin,pkg)} suspended=${context.packageManager.isPackageSuspended(pkg)}"))
+            } catch (_: PackageManager.NameNotFoundException) {
+                // Google components need not be installed on non-GMS devices.
+            } catch (e: Exception) {
+                recordControl(EnforcementControlResult("protected_service",pkg,"failed",detail=e.javaClass.simpleName))
+            }
+        }
         // While a locally-entered offline override is active, or a parent has flipped the manual
         // "pause all restrictions" kill-switch in Settings, deliberately open the device. A null
         // policy without one of those local escape hatches is instead protected setup; package
@@ -368,9 +401,17 @@ object AppEnforcer {
         applyPrivateDnsLock(dpm, admin)
 
         applySideloadRestriction(dpm, admin, blockSideloading = !overrideActive)
+        // No DISALLOW_INSTALL_APPS: Android also blocks Device Owner installs.
+        // Per-package uninstall protection preserves authenticated server removals.
+        setRestriction(dpm, admin, UserManager.DISALLOW_MODIFY_ACCOUNTS, !overrideActive && !ParentGoogleSetup.isActive())
+        setRestriction(dpm, admin, UserManager.DISALLOW_ADD_USER, !overrideActive)
+        setRestriction(dpm, admin, UserManager.DISALLOW_USER_SWITCH, !overrideActive)
+        setRestriction(dpm, admin, UserManager.DISALLOW_APPS_CONTROL, !overrideActive)
 
         applyBrowserPolicy(dpm, admin, context, locked = !overrideActive)
         recordManagementState(context)
+        if(ParentGoogleSetup.isActive()) recordControl(EnforcementControlResult(
+            "parent_google_setup","closed","pending",observed="temporary parent-authorized account setup"))
 
         // Permission denials/grants are distinct from schedule/visibility restrictions: an
         // offline override never temporarily lifts an explicit parent runtime denial. Hardware
@@ -408,17 +449,17 @@ object AppEnforcer {
 
         for (packageName in controllablePackages(context)) {
             if (packageName == ownPackage) continue
+            applyUninstallProtection(dpm,admin,packageName,
+                !access.parentMaintenance && packageName !in effectivePolicy?.packagesToUninstall.orEmpty())
 
             val notAllowed = !access.allows(packageName)
-            // The Play Store is only ever paused, never hidden (v0.58.1): hiding also stops its
-            // background service, which games like Toca Boca need to fetch their game data -
-            // confirmed live, it sat on its loading spinner until the Play Store was usable. Paused,
-            // a kid can't open it (and AppFilter leaves it off the home screen) but other apps can
-            // still use it in the background.
-            val shouldBeHidden = notAllowed && packageName != PLAY_STORE_PACKAGE
+            // Keep Play installed, but do not promise Billing/Play Pass compatibility.
+            val shouldBeHidden = notAllowed && hideUnapprovedPackage(packageName)
             // The default dialer is group-blockable like any other app, at the parent's request
             // (v0.54.1) - see this repo's CLAUDE.md on what that means for calls.
-            val shouldBeSuspended = notAllowed || packageName in groupBlocked
+            val shouldBeSuspended = suspendForChildAccess(packageName,!notAllowed,
+                effectivePolicy?.googlePlayCompatibility==true && observedLockTaskMode(context)=="locked",
+                packageName in groupBlocked)
             val (currentlySuspended, currentlyHidden) = try {
                 pm.isPackageSuspended(packageName) to dpm.isApplicationHidden(admin, packageName)
             } catch (e: PackageManager.NameNotFoundException) {
@@ -528,7 +569,7 @@ object AppEnforcer {
         val access = PolicyAccessDecision.from(effectivePolicy)
         val allowedPackages = access.allowedPackages.takeIf { !access.unrestricted }
         val screenLocked = effectivePolicy != null && mdm.lockReason() != LockReason.NONE
-        val shouldEngageKiosk = screenLocked || access.requiresManagedHome(effectivePolicy?.kioskDesired == true)
+        val shouldEngageKiosk = screenLocked || access.requiresManagedHome(effectivePolicy?.kioskDesired == true || ParentGoogleSetup.isActive())
         val pinnedPackages =
             if (screenLocked) lockedLockTaskPackages(context, allowedPackages) else allowedPackages.orEmpty() + ownPackage
 
@@ -918,9 +959,11 @@ object AppEnforcer {
         )
         if (OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return
 
-        if (PolicyAccessDecision.from(cachedPolicy()).allows(packageName)) return
-
+        if(packageName==PLAY_STORE_PACKAGE && cachedPolicy()?.googlePlayCompatibility==true &&
+            observedLockTaskMode(context)=="locked") return
         val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
+        applyUninstallProtection(dpm,admin,packageName,packageName !in cachedPolicy()?.packagesToUninstall.orEmpty())
+        if (PolicyAccessDecision.from(cachedPolicy()).allows(packageName)) return
         ManagementEventProducer.offer(
             ManagementEventCandidate(
                 type = ManagementEventCandidate.Type.UNAUTHORIZED_PACKAGE_OBSERVED,
@@ -933,7 +976,7 @@ object AppEnforcer {
             if (!notSuspended.isNullOrEmpty()) {
                 Log.w(LOG_TAG, "Platform refused to suspend newly-installed $packageName")
             }
-            val hiddenOk = dpm.setApplicationHidden(admin, packageName, true)
+            val hiddenOk = dpm.setApplicationHidden(admin, packageName, hideUnapprovedPackage(packageName))
             if (!hiddenOk) {
                 Log.w(LOG_TAG, "Platform refused to hide newly-installed $packageName")
             }
@@ -972,6 +1015,17 @@ object AppEnforcer {
         }
     }
 
+    private fun applyUninstallProtection(dpm:DevicePolicyManager,admin:ComponentName,pkg:String,blocked:Boolean) {
+        try {
+            if(dpm.isUninstallBlocked(admin,pkg)!=blocked) dpm.setUninstallBlocked(admin,pkg,blocked)
+            val observed=dpm.isUninstallBlocked(admin,pkg)
+            recordControl(EnforcementControlResult("uninstall_block", "$pkg=$blocked",
+                if(observed==blocked) "applied" else "refused", observed=observed.toString()))
+        } catch(e:Exception) {
+            recordControl(EnforcementControlResult("uninstall_block","$pkg=$blocked","failed",detail=e.javaClass.simpleName))
+        }
+    }
+
     private fun setRestriction(
         dpm: DevicePolicyManager,
         admin: ComponentName,
@@ -979,13 +1033,24 @@ object AppEnforcer {
         enabled: Boolean,
     ) {
         try {
+            val previous = dpm.getUserRestrictions(admin).getBoolean(restriction)
+            if (previous == enabled) {
+                recordControl(EnforcementControlResult("user_restriction:$restriction", enabled.toString(),
+                    "unchanged", observed = previous.toString()))
+                return
+            }
             if (enabled) {
                 dpm.addUserRestriction(admin, restriction)
             } else {
                 dpm.clearUserRestriction(admin, restriction)
             }
+            val observed = dpm.getUserRestrictions(admin).getBoolean(restriction)
+            recordControl(EnforcementControlResult("user_restriction:$restriction", enabled.toString(),
+                if (observed == enabled) "applied" else "refused", observed = observed.toString()))
         } catch (e: Exception) {
             Log.w(LOG_TAG, "Failed to ${if (enabled) "add" else "clear"} restriction $restriction", e)
+            recordControl(EnforcementControlResult("user_restriction:$restriction", enabled.toString(),
+                "failed", detail = e.message ?: e.javaClass.simpleName))
         }
     }
 

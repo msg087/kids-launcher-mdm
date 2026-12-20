@@ -4,6 +4,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NetworkLifecycleTest {
+    @Test fun replacementGuardRequiresNewProcessAndCurrentTunnel() {
+        assertFalse(replacementGuardCanRelease(41,41,true))
+        assertFalse(replacementGuardCanRelease(41,42,false))
+        assertFalse(replacementGuardCanRelease(0,42,true))
+        assertTrue(replacementGuardCanRelease(41,42,true))
+        assertTrue(replacementGuardCanRelease(41,41,true,newBoot=true))
+    }
+    @Test fun dnsAuthorityNeedsEnrollmentButNotInstallationReadiness() {
+        val enrolled=BootState.Credentials("https://mdm.example","test-token","generation")
+        assertTrue(dnsPolicyIsCurrent(enrolled,enrolled,"list-v2","list-v2"))
+        assertFalse(dnsPolicyIsCurrent(null,enrolled,"list-v2","list-v2"))
+        assertFalse(dnsPolicyIsCurrent(enrolled,enrolled.copy(enrollmentGeneration="new"),"list-v2","list-v2"))
+        assertFalse(dnsPolicyIsCurrent(enrolled,enrolled,"list-v1","list-v2"))
+        assertFalse(dnsPolicyIsCurrent(enrolled,enrolled,null,null))
+    }
+    @Test fun expiryRevokesAtDeadlineWithoutDisablingBaseEnforcement() {
+        val windows=mutableMapOf("org.example.app" to 60_000L)
+        val rules=mapOf("org.example.app" to 1)
+        expireNetworkWindows(windows,59_999L)
+        assertTrue(windows.containsKey("org.example.app"))
+        expireNetworkWindows(windows,60_000L)
+        assertFalse(windows.containsKey("org.example.app"))
+        assertTrue(requiresNetworkEnforcement(rules))
+    }
     @Test fun networkRestrictionsActivateWithoutAnIndependentToggle() {
         assertFalse(requiresNetworkEnforcement(emptyMap()))
         assertFalse(requiresNetworkEnforcement(mapOf("*" to -1,"org.example.app" to -1)))

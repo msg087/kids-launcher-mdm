@@ -6,6 +6,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PolicyAccessDecisionTest {
+    @Test fun `google parent lease is not recovered from a durable restore marker`() {
+        assertFalse(parentGoogleLeaseValid(0,1))
+        assertTrue(parentGoogleLeaseValid(300_000,299_999))
+        assertFalse(parentGoogleLeaseValid(300_000,300_000))
+        assertFalse(parentGoogleLeaseValid(300_000,300_001))
+    }
+    @Test fun `play background compatibility never approves its child UI or unblocks other apps`() {
+        assertTrue(suspendForChildAccess("com.android.vending",false,false,false))
+        assertFalse(suspendForChildAccess("com.android.vending",false,true,false))
+        assertTrue(suspendForChildAccess("com.android.vending",false,true,true))
+        assertTrue(suspendForChildAccess("unapproved.browser",false,true,false))
+        assertFalse(PolicyAccessDecision.from(PolicyResponse(googlePlayCompatibility=true,
+            appAccessMode=POLICY_ACCESS_ALLOWLIST)).allows("com.android.vending"))
+    }
+    @Test fun `storefront stays parent only even when legacy approvals contain it`() {
+        for (mode in listOf(null, POLICY_ACCESS_ALLOWLIST, POLICY_ACCESS_UNRESTRICTED)) {
+            val access=PolicyAccessDecision.from(PolicyResponse(appAccessMode=mode,allowlist=listOf("com.android.vending","school.example")))
+            assertFalse(access.allows("com.android.vending"))
+            assertFalse("com.android.vending" in access.allowedPackages)
+            assertTrue(access.allows("school.example"))
+        }
+        assertFalse(hideUnapprovedPackage("com.android.vending"))
+        assertTrue(hideUnapprovedPackage("unapproved.store"))
+        assertTrue(PolicyAccessDecision(false,true,emptySet(),parentMaintenance=true).allows("com.android.vending"))
+        val services=PolicyAccessDecision.from(PolicyResponse(appAccessMode=POLICY_ACCESS_ALLOWLIST,
+            allowlist=listOf("com.google.android.gms","com.google.android.gsf")))
+        assertFalse(services.allows("com.google.android.gms"))
+        assertFalse(services.allows("com.google.android.gsf"))
+    }
     @Test fun `system settings is never a child app even in a legacy saved allowlist`() {
         for (mode in listOf(null, POLICY_ACCESS_ALLOWLIST, POLICY_ACCESS_UNRESTRICTED)) {
             val access = PolicyAccessDecision.from(PolicyResponse(appAccessMode = mode, allowlist = listOf(SETTINGS_PACKAGE)))

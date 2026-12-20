@@ -206,6 +206,11 @@ class Application : android.app.Application() {
 
         // Find My Device's before-first-unlock copy of the server URL/token - see BootState.
         BootState.mirror(this)
+        if (com.kidslauncher.mdm.server.ParentGoogleSetup.needsRecovery(this)) {
+            CoroutineScope(Dispatchers.IO).launch {
+                com.kidslauncher.mdm.server.ParentGoogleSetup.close(this@Application)
+            }
+        }
 
 
         LauncherPreferences.getSharedPreferences()

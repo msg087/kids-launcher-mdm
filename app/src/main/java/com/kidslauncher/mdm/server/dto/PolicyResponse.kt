@@ -68,6 +68,7 @@ data class PolicyResponse(
     val quickControlsMask: Long = 0,
     val pendingCommand: PendingCommand? = null,
     val vpnFilterEnabled: Boolean = true,
+    val googlePlayCompatibility: Boolean = false,
     val dnsFilterVersion: String? = null,
     val dnsUpstreamProvider: String = "cloudflare",
     val packagesToUninstall: List<String> = emptyList(),

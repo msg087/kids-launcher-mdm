@@ -5,7 +5,8 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
 import android.widget.TextView
-import android.widget.GridLayout
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
@@ -28,7 +29,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import java.util.Locale
 
 private const val SOURCE_CATALOG = "catalog"
@@ -48,22 +48,27 @@ class DiscoverAppsActivity : AppCompatActivity() {
     private var displayedResults: List<DiscoverApp> = emptyList()
     private var displayedOffline = false
     private var actionInFlightPackage: String? = null
+    private var selectedSource = SOURCE_CATALOG
     private var topic = ""
     private var typing: Job? = null
-    private val artworkJobs = mutableListOf<Job>()
+    private val discoverAdapter by lazy { DiscoverAppsAdapter(::bindResult) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        LauncherPreferences.theme().colorTheme().applyToTheme(theme)
         binding = ActivityDiscoverAppsBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        binding.discoverResults.layoutManager = GridLayoutManager(this, 2)
+        binding.discoverResults.adapter = discoverAdapter
         updateGridColumns()
         binding.discoverSort.setOnCheckedChangeListener { _, _ -> search() }
 
-        for ((id, label) in listOf("" to "Featured", "learning" to "Learning", "games" to "Games & puzzles",
-            "creative" to "Art & music", "reading" to "Reading")) {
+        for ((id, label) in listOf("" to R.string.discover_product_featured, "learning" to R.string.discover_product_learning,
+            "games" to R.string.discover_product_games, "creative" to R.string.discover_product_creative,
+            "reading" to R.string.discover_product_reading)) {
             binding.discoverTopics.addView(android.widget.Button(this).apply {
                 tag = id
-                text = label
+                text = getString(label)
                 isAllCaps = false
                 setOnClickListener {
                     topic = id
@@ -93,22 +98,35 @@ class DiscoverAppsActivity : AppCompatActivity() {
                 }
             }
         })
-        binding.discoverSource.setOnCheckedChangeListener { _, _ ->
-            invalidateDisplayedResults()
-            val history = source() == SOURCE_REQUESTS
-            binding.discoverCollections.isVisible = binding.discoverPlay.isChecked
-            binding.discoverSort.isVisible = source() == SOURCE_CATALOG
-            binding.discoverQuery.isVisible = !history
-            binding.discoverSearch.setText(if (history) R.string.find_apps_refresh else R.string.find_apps_search)
-            search()
+        listOf(binding.discoverCatalog to SOURCE_CATALOG, binding.discoverPlay to SOURCE_PLAY,
+            binding.discoverRequests to SOURCE_REQUESTS).forEach { (button, source) ->
+            button.setOnClickListener {
+                if (selectedSource == source) return@setOnClickListener
+                selectedSource = source
+                updateSourceUi()
+            }
         }
+        updateSourceUi()
 
         (application as Application).apps.observe(this) {
             // A normal tracked-app install changes this LiveData. Re-render so its row becomes
             // Open without requiring a second server query.
             renderResults(displayedResults, displayedOffline)
         }
-        search() // Entering the screen browses the family catalog immediately, including blank q.
+        // updateSourceUi() enters the family catalog immediately, including a blank query.
+    }
+
+    private fun updateSourceUi() {
+        invalidateDisplayedResults()
+        val history = source() == SOURCE_REQUESTS
+        binding.discoverCatalog.isSelected = selectedSource == SOURCE_CATALOG
+        binding.discoverPlay.isSelected = selectedSource == SOURCE_PLAY
+        binding.discoverRequests.isSelected = history
+        binding.discoverCollections.isVisible = selectedSource == SOURCE_PLAY
+        binding.discoverSort.isVisible = source() == SOURCE_CATALOG
+        binding.discoverQuery.isVisible = !history
+        binding.discoverSearch.setText(if (history) R.string.find_apps_refresh else R.string.find_apps_search)
+        search()
     }
 
     override fun onResume() {
@@ -125,12 +143,13 @@ class DiscoverAppsActivity : AppCompatActivity() {
     private fun updateGridColumns() {
         val config = resources.configuration
         val usableWidth = config.screenWidthDp - 32 // screen gutters
-        binding.discoverResults.columnCount = (usableWidth / (148 * config.fontScale.coerceAtLeast(1f))).toInt().coerceIn(1, 5)
+        (binding.discoverResults.layoutManager as? GridLayoutManager)?.spanCount =
+            (usableWidth / (148 * config.fontScale.coerceAtLeast(1f))).toInt().coerceIn(1, 5)
     }
 
-    private fun source(): String = when (binding.discoverSource.checkedRadioButtonId) {
-        R.id.discover_requests -> SOURCE_REQUESTS
-        R.id.discover_play -> if (binding.discoverQuery.text.isNullOrBlank()) "collection" else SOURCE_PLAY
+    private fun source(): String = when (selectedSource) {
+        SOURCE_REQUESTS -> SOURCE_REQUESTS
+        SOURCE_PLAY -> if (binding.discoverQuery.text.isNullOrBlank()) "collection" else SOURCE_PLAY
         else -> SOURCE_CATALOG
     }
 
@@ -161,10 +180,11 @@ class DiscoverAppsActivity : AppCompatActivity() {
         val generation = ++requestGeneration
         displayedResults = emptyList()
         displayedOffline = false
-        binding.discoverResults.removeAllViews()
+        discoverAdapter.submit(emptyList(), offline = false)
         showMessage(null)
 
         binding.discoverSearch.isEnabled = false
+        showMessage(getString(if (requestedSource == SOURCE_REQUESTS) R.string.discover_product_loading_requests else R.string.discover_product_loading))
 
         lifecycleScope.launch {
             val results = try {
@@ -184,7 +204,7 @@ class DiscoverAppsActivity : AppCompatActivity() {
                         displayedResults = local
                         displayedOffline = true
                         renderResults(local, offline = true)
-                        showMessage(getString(R.string.find_apps_offline_installed))
+                        showMessage(getString(R.string.discover_product_offline))
                         return@launch
                     }
                 }
@@ -195,7 +215,7 @@ class DiscoverAppsActivity : AppCompatActivity() {
                 displayedResults = results
                 displayedOffline = false
                 renderResults(results, offline = false)
-                if (requestedSource == SOURCE_REQUESTS) showMessage(getString(R.string.find_apps_requests_note))
+                if (requestedSource == SOURCE_REQUESTS) showMessage(getString(R.string.discover_product_request_note))
             }
         }
     }
@@ -207,13 +227,12 @@ class DiscoverAppsActivity : AppCompatActivity() {
         binding.discoverSearch.isEnabled = true
         displayedResults = emptyList()
         displayedOffline = false
-        binding.discoverResults.removeAllViews()
+        discoverAdapter.submit(emptyList(), offline = false)
         showMessage(null)
     }
 
     private fun renderResults(results: List<DiscoverApp>, offline: Boolean) {
         clearArtwork()
-        binding.discoverResults.removeAllViews()
         binding.discoverSort.isVisible = source() == SOURCE_CATALOG && !offline
         val shelf = when (source()) {
             SOURCE_CATALOG -> R.string.find_apps_catalog
@@ -221,20 +240,22 @@ class DiscoverAppsActivity : AppCompatActivity() {
             else -> R.string.find_apps_play
         }
         binding.discoverShelf.text = getString(R.string.find_apps_shelf_count, getString(shelf), results.size)
-        results.forEach { addResult(it, offline) }
+        discoverAdapter.submit(results, offline)
     }
 
     private fun clearArtwork() {
-        artworkJobs.forEach { it.cancel() }
-        artworkJobs.clear()
+        discoverAdapter.cancelArtwork()
     }
 
-    private fun addResult(result: DiscoverApp, offline: Boolean) {
-        val row = ItemDiscoverAppBinding.inflate(layoutInflater, binding.discoverResults, false)
-        (row.root.layoutParams as GridLayout.LayoutParams).apply {
-            width = 0
-            columnSpec = GridLayout.spec(GridLayout.UNDEFINED, GridLayout.FILL, 1f)
-        }
+    private fun bindResult(row: ItemDiscoverAppBinding, result: DiscoverApp, offline: Boolean, holder: DiscoverAppsAdapter.Holder) {
+        // RecyclerView reuses every visual and click state unless we explicitly reset it.
+        row.discoverArt.setImageDrawable(null)
+        row.discoverArt.isVisible = false
+        row.discoverBadge.isVisible = true
+        row.discoverAppAction.isVisible = true
+        row.discoverAppAction.isEnabled = true
+        row.discoverAppAction.setOnClickListener(null)
+        row.discoverRequestStatus.isVisible = false
         row.discoverAppTitle.text = result.title
         row.discoverCover.backgroundTintList = android.content.res.ColorStateList.valueOf(
             coverColors[Math.floorMod(result.packageName.hashCode(), coverColors.size)]
@@ -247,8 +268,9 @@ class DiscoverAppsActivity : AppCompatActivity() {
             row.discoverArt.isVisible = true
             row.discoverBadge.isVisible = false
         } else if (!offline && result.iconUrl != null) {
-            artworkJobs += lifecycleScope.launch {
+            holder.artworkJob = lifecycleScope.launch {
                 val image = StoreArtwork.load(result.iconUrl) ?: return@launch
+                if (holder.boundPackage != result.packageName) return@launch
                 row.discoverArt.setImageBitmap(image)
                 row.discoverArt.isVisible = true
                 row.discoverBadge.isVisible = false
@@ -267,7 +289,6 @@ class DiscoverAppsActivity : AppCompatActivity() {
                 "approved" -> R.string.find_apps_approved
                 else -> R.string.find_apps_declined
             })
-            binding.discoverResults.addView(row.root)
             return
         }
         // A server denial always wins over the local installed state; never offer a bypassing Open.
@@ -290,7 +311,7 @@ class DiscoverAppsActivity : AppCompatActivity() {
                 "install" -> R.string.find_apps_install
                 "ask" -> R.string.find_apps_ask
                 "asked" -> R.string.find_apps_asked
-                "installing" -> R.string.find_apps_installing
+                "installing" -> R.string.discover_product_installing
                 "denied" -> R.string.find_apps_denied
                 else -> R.string.find_apps_denied
             }
@@ -301,7 +322,6 @@ class DiscoverAppsActivity : AppCompatActivity() {
             row.discoverAppAction.isEnabled = mayRequest
             if (mayRequest) row.discoverAppAction.setOnClickListener { request(result) }
         }
-        binding.discoverResults.addView(row.root)
     }
 
     private fun request(result: DiscoverApp) {
@@ -320,11 +340,19 @@ class DiscoverAppsActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 null
             }
-            if (response?.isSuccessful == true && result.action == "install") {
-                try {
-                    withContext(Dispatchers.IO) { performMdmSync(applicationContext) }
-                } catch (_: Exception) {
-                    // The accepted catalog assignment remains on the server for the normal sync.
+            if (response?.isSuccessful == true) {
+                android.widget.Toast.makeText(
+                    this@DiscoverAppsActivity,
+                    if (result.action == "install") R.string.discover_product_install_queued
+                    else R.string.discover_product_request_sent,
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+                if (result.action == "install") lifecycleScope.launch(Dispatchers.IO) {
+                    try {
+                        performMdmSync(applicationContext)
+                    } catch (_: Exception) {
+                        // The accepted assignment is durable. The regular sync retries it.
+                    }
                 }
             }
             actionInFlightPackage = null

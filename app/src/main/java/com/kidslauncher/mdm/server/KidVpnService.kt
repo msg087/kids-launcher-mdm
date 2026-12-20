@@ -185,6 +185,7 @@ class KidVpnService : VpnService() {
         val established = establishTunnel() ?: return
         pfd = established
         scope.launch { readLoop(established) }
+        AppNetworkPolicy.replacementTunnelReady(applicationContext)
     }
 
     /** A new tunnel interface (replacing any current one - Android swaps over), or null. Leaves
@@ -299,6 +300,9 @@ class KidVpnService : VpnService() {
             val domain = question.name.toString(true)
 
             val category = DnsFilterEngine.classify(domain)
+            if (com.kidslauncher.mdm.BuildConfig.DEBUG) {
+                Log.d(LOG_TAG, "DNS id=${message.header.id} type=${question.type} domain=$domain decision=${if(category==null) "forward" else "block"}")
+            }
             val responseBytes = if (category != null) {
                 BlockedEventLog.record(applicationContext, domain, category)
                 buildBlockedResponse(message)

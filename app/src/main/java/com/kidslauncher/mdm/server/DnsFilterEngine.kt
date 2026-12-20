@@ -85,7 +85,7 @@ object DnsFilterEngine {
      * loaded. Safe to call even if [KidVpnService] isn't running yet - just updates the on-disk
      * cache; the service picks it up via [loadFromDisk] the next time it (re)starts, or immediately
      * if it's already running, since this also updates the in-memory map directly. */
-    suspend fun refreshIfNeeded(context: Context, api: MdmApi, newVersion: String?) {
+    suspend fun refreshIfNeeded(context: Context, api: MdmApi, newVersion: String?, stillCurrent: () -> Boolean = { true }) {
         if (newVersion.isNullOrBlank() || newVersion == loadedVersion) return
         try {
             val response = api.getDnsBlocklist()
@@ -113,6 +113,8 @@ object DnsFilterEngine {
                 Log.w(LOG_TAG, "Rejected invalid DNS blocklist response")
                 return
             }
+            // A download started under an old enrollment/policy cannot activate afterward.
+            if (!stillCurrent()) return
             val snapshot = CachedBlocklistSnapshot(newVersion, map, allowed)
             val atomicFile = AtomicFile(File(context.filesDir, SNAPSHOT_FILE))
             val stream = atomicFile.startWrite()

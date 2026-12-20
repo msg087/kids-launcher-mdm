@@ -31,6 +31,9 @@ class LockedBootReceiver : BroadcastReceiver() {
             Log.i(LOG_TAG, "Android setup is still active - deferring command listener")
             return
         }
+        // Restore expiry alarms (cleared by reboot) before any network/authentication attempt.
+        ParentGoogleSetup.restoreLocked(context)
+        AppNetworkPolicy.restore(context.applicationContext)
         val credentials = BootState.credentials(context)
         if (credentials == null) {
             Log.i(LOG_TAG, "Not enrolled - nothing to start")

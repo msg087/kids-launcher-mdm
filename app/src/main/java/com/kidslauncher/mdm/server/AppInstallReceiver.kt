@@ -111,6 +111,7 @@ class AppInstallReceiver : BroadcastReceiver() {
             }
         }
 
+        if(isLauncher && status!=PackageInstaller.STATUS_SUCCESS) AppNetworkPolicy.abortReplacement(context)
         // Not deleted on success for the launcher's own self-update: the running process is about
         // to be replaced anyway, and there's a real chance this callback never gets to finish
         // running before that happens. Any other app's file is always safe to clean up
@@ -123,6 +124,7 @@ class AppInstallReceiver : BroadcastReceiver() {
     }
 
     private fun fail(context: Context, operation: InstallOperation, reason: String) {
+        if(operation.isLauncher) AppNetworkPolicy.abortReplacement(context)
         TrackedAppUpdateState.updateOperation(context, operation.installKey, operation.attemptId) {
             it.copy(state = InstallOperationState.FAILED, failureReason = reason)
         }

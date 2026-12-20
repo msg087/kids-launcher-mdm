@@ -4,6 +4,7 @@
 
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.WRITE_SYNC_SETTINGS" />
     <!-- App groups (AppGroups.kt) count each group's daily screen time from Android's usage
          events. This is an app-op permission a Device Owner can't grant itself, so declaring it
          only makes the app appear under Settings > Usage access; a parent allows it once from
@@ -63,6 +64,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- LockedBootReceiver - starts Find My Device before the first unlock after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Essential parental-policy expiry; PendingIntent alarms survive process death. -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <!-- KidVpnService's on-device DNS filter (see CLAUDE.md) - "specialUse" since none of the
          other API 34 foreground-service types fit "local VPN packet filter"; the required
@@ -138,6 +141,7 @@
         <activity
             android:name=".ui.PlaySignInActivity"
             android:exported="false" />
+        <activity android:name=".ui.GoogleAccountSetupActivity" android:exported="false" />
         <activity
             android:name=".ui.ReportCrashActivity"
             android:exported="false" />
@@ -280,5 +284,7 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local ad/content DNS filtering VPN" />
         </service>
+        <receiver android:name=".server.NetworkExpiryReceiver" android:exported="false"
+            android:directBootAware="true" />
     </application>
 </manifest>

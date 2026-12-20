@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="discover_product_title">App store</string>
+    <string name="discover_product_intro">Choose an app, then install it or ask your parent.</string>
+    <string name="discover_product_catalog">My apps</string>
+    <string name="discover_product_play">Explore</string>
+    <string name="discover_product_history">Requests</string>
+    <string name="discover_product_featured">Featured</string>
+    <string name="discover_product_learning">Learning</string>
+    <string name="discover_product_games">Games</string>
+    <string name="discover_product_creative">Create</string>
+    <string name="discover_product_reading">Reading</string>
+    <string name="discover_product_loading">Finding apps…</string>
+    <string name="discover_product_loading_requests">Checking requests…</string>
+    <string name="discover_product_installing">Getting ready</string>
+    <string name="discover_product_offline">You’re offline. Showing apps already on this phone.</string>
+    <string name="discover_product_request_note">Your parent decides which apps are ready. Approved apps may still take a moment to arrive.</string>
+    <string name="discover_product_install_queued">Your app is on its way. You can keep browsing.</string>
+    <string name="discover_product_request_sent">Request sent! You can check it in Requests.</string>
+</resources>

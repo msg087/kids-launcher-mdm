@@ -54,6 +54,14 @@ private const val LOG_TAG = "MdmSyncWorker"
 // compared to a corrupted install.
 private val syncMutex = Mutex()
 private val installerMutex = Mutex()
+private val dnsPolicyMutex = Mutex()
+internal fun dnsPolicyIsCurrent(
+    expected: BootState.Credentials?,
+    current: BootState.Credentials?,
+    expectedVersion: String?,
+    currentVersion: String?,
+): Boolean = expected != null && expected == current &&
+    !expectedVersion.isNullOrBlank() && expectedVersion == currentVersion
 private val deferredWorkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 private val deferredWorkLock = Any()
 private var deferredWorkerRunning = false
@@ -103,6 +111,7 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
     val freshPolicy = fetchedPolicy?.takeIf { acceptFetchedPolicy(it) }
     if (fetchedPolicy != null && freshPolicy == null) policyFailure("policy_authority_rejected")
     if (freshPolicy != null) {
+        if(!freshPolicy.googlePlayCompatibility && ParentGoogleSetup.isActive()) ParentGoogleSetup.close(context)
         BootState.prefs(context).edit().putInt("speakerMax", freshPolicy.speakerMax)
             .putInt("wiredMax", freshPolicy.wiredMax).putInt("bluetoothMax", freshPolicy.bluetoothMax).apply()
         MediaVolume.evaluate(context)
@@ -118,6 +127,20 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
         // KidVpnService reads this cached value directly (it never talks to the network itself for
         // policy) - see DnsFilterEngine.resolveUpstream.
         mdm.dnsUpstreamProvider(freshPolicy.dnsUpstreamProvider)
+        // DNS is an independent enforcement control, not an application install.
+        // A failed setup control must not strand an enrolled device on a stale list.
+        val credentials = BootState.credentials(context)
+        deferredWorkScope.launch {
+            dnsPolicyMutex.withLock {
+                fun stillCurrent() = dnsPolicyIsCurrent(
+                    credentials, BootState.credentials(context),
+                    freshPolicy.dnsFilterVersion, cachedPolicy()?.dnsFilterVersion,
+                )
+                if (stillCurrent()) {
+                    DnsFilterEngine.refreshIfNeeded(context, api, freshPolicy.dnsFilterVersion, ::stillCurrent)
+                }
+            }
+        }
         // Only ever dispatched off a genuinely fresh fetch, never the cached fallback below - the
         // cached policy blob can still hold a `pendingCommand` from a past cycle that's already
         // been delivered and consumed server-side, and replaying it from cache while offline would
@@ -299,7 +322,6 @@ private suspend fun performDeferredMdmWork(context: Context, work: DeferredMdmWo
     // Parent evidence is latency-sensitive and must not sit behind APK transfers.
     reportParentEvents(context, work.authority)
     val api = currentApiForAuthority(context, work.authority)?.api ?: return
-    DnsFilterEngine.refreshIfNeeded(context, api, work.policy.dnsFilterVersion)
     if (currentInstallAuthorityIdentity(context, work.authority.canonicalServer) != work.authority) return
     checkForTrackedAppUpdates(context, api, work.authority)
 }
@@ -953,7 +975,10 @@ private suspend fun copyWithProgressReports(
 private fun collectInstalledApps(context: Context): List<InstalledApp> {
     val pm = context.packageManager
     val dangerous = mutableMapOf<String, Boolean>()
-    return controllablePackages(context)
+    val protected = protectedServicePackages(context)
+    val dpm = context.getSystemService(DevicePolicyManager::class.java)
+    val admin = ComponentName(context,MdmDeviceAdminReceiver::class.java)
+    return (controllablePackages(context) + protected).distinct()
         .filter { it != context.packageName }
         .mapNotNull { packageName ->
             try {
@@ -968,6 +993,9 @@ private fun collectInstalledApps(context: Context): List<InstalledApp> {
                     label = pm.getApplicationLabel(info).toString(),
                     preinstalled = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
                     installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0,
+                    accessClass = if(packageName in protected) "protected_service" else "optional_app",
+                    observedHidden = runCatching { dpm.isApplicationHidden(admin,packageName) }.getOrNull(),
+                    observedSuspended = runCatching { pm.isPackageSuspended(packageName) }.getOrNull(),
                     runtimePermissions = pkg.requestedPermissions.orEmpty().filter { permission ->
                         dangerous.getOrPut(permission) {
                             try {

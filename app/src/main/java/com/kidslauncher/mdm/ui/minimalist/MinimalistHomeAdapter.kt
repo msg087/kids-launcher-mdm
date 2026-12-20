@@ -32,7 +32,8 @@ class MinimalistHomeAdapter(
 
     private val apps = (activity.applicationContext as Application).apps
     private val appsListDisplayed: MutableList<AbstractDetailedAppInfo> = mutableListOf()
-    private val preferences = activity.getSharedPreferences("home_appearance", Activity.MODE_PRIVATE)
+    private val preferences = activity.getSharedPreferences(HomeAppearance.PREFERENCES, Activity.MODE_PRIVATE)
+    private val appearance = HomeAppearance(activity)
     private var dragging = false
 
     fun enableDrag(grid: RecyclerView) {
@@ -105,7 +106,9 @@ class MinimalistHomeAdapter(
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val app = appsListDisplayed[position]
         holder.textView.text = app.getCustomLabel(activity)
-        val size = (48 * activity.resources.displayMetrics.density).toInt()
+        // Launcher supplied icons can already be adaptive; setting the drawable bounds preserves
+        // their mask while giving touch-friendly 64–80dp visual targets.
+        val size = appearance.iconSizePx()
         val icon = app.getIcon(activity).mutate()
         icon.setBounds(0, 0, size, size)
         holder.textView.setCompoundDrawablesRelative(null, icon, null, null)

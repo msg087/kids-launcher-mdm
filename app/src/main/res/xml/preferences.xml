@@ -43,6 +43,9 @@
         android:key="settings_mdm_play_signin"
         android:title="@string/settings_mdm_play_signin"
         android:summary="@string/settings_mdm_play_signin_summary" />
+    <Preference android:key="settings_mdm_google_device_setup"
+        android:title="Set up Google account on this tablet"
+        android:summary="Parent-only, five-minute setup using Google's authenticator. Requires dashboard compatibility opt-in; does not use the server's account." />
 
     <Preference
         android:key="settings_mdm_usage_access"

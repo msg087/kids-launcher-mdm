@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.database.ContentObserver
+import android.net.Uri
 import android.provider.Settings
 import android.os.Build
 import android.os.Bundle
@@ -15,8 +16,14 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.widget.TextView
+import android.widget.Toast
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.view.Gravity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import com.kidslauncher.mdm.Application
@@ -42,6 +49,7 @@ import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.requestNotificationPermission
 import com.kidslauncher.mdm.setDefaultHomeScreen
 import com.kidslauncher.mdm.ui.minimalist.MinimalistHomeAdapter
+import com.kidslauncher.mdm.ui.minimalist.HomeAppearance
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -68,6 +76,11 @@ class HomeActivity : UIObjectActivity() {
 
     private lateinit var binding: ActivityHomeBinding
     private lateinit var minimalistAdapter: MinimalistHomeAdapter
+    private lateinit var homeAppearance: HomeAppearance
+    private lateinit var photoPicker: ActivityResultLauncher<PickVisualMediaRequest>
+    private var appearanceGeneration = 0L
+    private var pendingPhotoUri: Uri? = null
+    private var photoPreviewShowing = false
 
     private var sharedPreferencesListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, prefKey ->
@@ -131,57 +144,105 @@ class HomeActivity : UIObjectActivity() {
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        // Android's scoped visual-media picker exposes photos only, never a broad file browser.
+        // Its result may arrive before readiness is recomputed after returning to Home, so retain
+        // it in memory and present it only from the READY rendering path below.
+        photoPicker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+            if (uri != null && ::homeAppearance.isInitialized) {
+                pendingPhotoUri = uri
+                maybeShowPendingPhotoPreview()
+            }
+        }
+
+        homeAppearance = HomeAppearance(this)
         minimalistAdapter = MinimalistHomeAdapter(this) { childUsePermitted }
         val layout = androidx.recyclerview.widget.GridLayoutManager(this, 4)
         binding.homeMinimalistList.layoutManager = layout
-        binding.homeMinimalistList.addOnLayoutChangeListener { grid, _, _, _, _, _, _, _, _ ->
-            val columns = (grid.width / (96 * resources.displayMetrics.density)).toInt().coerceAtLeast(1)
+        fun updateGridSpan() {
+            val configured = homeAppearance.columns
+            val density = resources.displayMetrics.density
+            val availableWidth = binding.homeMinimalistList.width
+            // A saved tablet preference must not force 80dp icons or enlarged labels into tiny
+            // phone cells. Keep the preference intact, but use fewer columns until space returns.
+            val iconCellWidth = homeAppearance.iconSizePx() + (32 * density).toInt()
+            val labelCellWidth = (88 * density * resources.configuration.fontScale).toInt()
+            val minimumCellWidth = kotlin.math.max(iconCellWidth, labelCellWidth)
+            val maximumAccessibleColumns = if (availableWidth > 0) {
+                (availableWidth / minimumCellWidth).coerceAtLeast(1)
+            } else 1
+            val auto = (availableWidth / (144 * density)).toInt().coerceIn(1, 5)
+            val requested = if (configured == 0) auto else configured
+            val columns = requested.coerceAtMost(maximumAccessibleColumns)
             if (layout.spanCount != columns) layout.spanCount = columns
+        }
+        binding.homeMinimalistList.addOnLayoutChangeListener { grid, _, _, _, _, _, _, _, _ ->
+            updateGridSpan()
         }
         binding.homeMinimalistList.adapter = minimalistAdapter
         minimalistAdapter.enableDrag(binding.homeMinimalistList)
-        val appearance = getSharedPreferences("home_appearance", MODE_PRIVATE)
-        fun showWallpaper(choice: Int) {
-            val colors = when (choice) {
-                1 -> intArrayOf(0xff25475e.toInt(), 0xff142438.toInt())
-                2 -> intArrayOf(0xff406551.toInt(), 0xff182e29.toInt())
-                3 -> intArrayOf(0xff805478.toInt(), 0xff33233e.toInt())
-                else -> null
-            }
-            binding.homeMinimalistContainer.background = colors?.let {
-                android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR, it)
+        fun applyAppearance() {
+            val generation = ++appearanceGeneration
+            homeAppearance.applyChrome(
+                binding.homeMinimalistContainer,
+                binding.homeDock,
+                binding.homeProductHeader,
+            )
+            updateGridSpan()
+            minimalistAdapter.notifyDataSetChanged()
+            val photo = homeAppearance.photoUri() ?: return
+            val width = binding.homeMinimalistContainer.width
+            val height = binding.homeMinimalistContainer.height
+            if (width <= 0 || height <= 0) return
+            CoroutineScope(Dispatchers.IO).launch {
+                val drawable = homeAppearance.loadCroppedPhoto(photo, width, height, homeAppearance.photoFocalPoint())
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || generation != appearanceGeneration) return@runOnUiThread
+                    if (drawable == null) {
+                        homeAppearance.clearPhoto()
+                        Toast.makeText(this@HomeActivity, R.string.home_product_photo_unavailable, Toast.LENGTH_SHORT).show()
+                    } else binding.homeMinimalistContainer.background = drawable
+                }
             }
         }
-        showWallpaper(appearance.getInt("wallpaper", 0))
-        fun showTheme(choice: Int) {
-            val light = choice == 1
-            binding.homeDock.setBackgroundColor(if (light) 0xfff2f1f5.toInt() else 0xff25242a.toInt())
-            for (index in 0 until binding.homeDock.childCount) {
-                (binding.homeDock.getChildAt(index) as TextView).setTextColor(
-                    if (light) android.graphics.Color.BLACK else android.graphics.Color.WHITE
-                )
-            }
-        }
-        showTheme(appearance.getInt("theme", 0))
+        binding.root.post { applyAppearance() }
         fun chooseWallpaper() {
+            val choices = resources.getStringArray(R.array.home_wallpapers).toMutableList().apply {
+                add(getString(R.string.home_product_photo))
+                if (homeAppearance.hasPhoto()) add(getString(R.string.home_product_photo_clear))
+            }
             android.app.AlertDialog.Builder(this).setTitle(R.string.home_wallpaper)
-                .setSingleChoiceItems(R.array.home_wallpapers, appearance.getInt("wallpaper", 0)) { dialog, choice ->
-                    appearance.edit().putInt("wallpaper", choice).apply()
-                    showWallpaper(choice)
+                .setItems(choices.toTypedArray()) { dialog, choice ->
+                    when {
+                        choice < 4 -> homeAppearance.wallpaper = choice
+                        choices[choice] == getString(R.string.home_product_photo) -> launchPhotoPicker()
+                        else -> homeAppearance.clearPhoto()
+                    }
+                    applyAppearance()
                     dialog.dismiss()
                 }.show()
         }
         binding.homePersonalize.setOnClickListener {
             if (!childUsePermitted) return@setOnClickListener
             android.app.AlertDialog.Builder(this).setTitle(R.string.home_appearance)
-                .setItems(arrayOf(getString(R.string.home_wallpaper), getString(R.string.home_dock_theme))) { _, selected ->
-                    if (selected == 0) chooseWallpaper() else {
-                        android.app.AlertDialog.Builder(this).setTitle(R.string.home_dock_theme)
-                            .setSingleChoiceItems(R.array.home_themes, appearance.getInt("theme", 0)) { dialog, theme ->
-                                appearance.edit().putInt("theme", theme).apply()
-                                showTheme(theme)
+                .setItems(arrayOf(getString(R.string.home_wallpaper), getString(R.string.home_product_theme), getString(R.string.home_product_accent), getString(R.string.home_product_layout), getString(R.string.home_parent_settings))) { _, selected ->
+                    if (selected == 0) chooseWallpaper() else if (selected == 1) {
+                        android.app.AlertDialog.Builder(this).setTitle(R.string.home_product_theme)
+                            .setSingleChoiceItems(R.array.home_themes, homeAppearance.theme) { dialog, theme ->
+                                homeAppearance.theme = theme
+                                LauncherPreferences.theme().colorTheme(
+                                    if (theme == 1) com.kidslauncher.mdm.preferences.theme.ColorTheme.LIGHT
+                                    else com.kidslauncher.mdm.preferences.theme.ColorTheme.DARK,
+                                )
+                                applyAppearance()
                                 dialog.dismiss()
+                                recreate()
                             }.show()
+                    } else if (selected == 2) {
+                        chooseAccent { applyAppearance() }
+                    } else if (selected == 4) {
+                        openSettings(this)
+                    } else {
+                        chooseLayout { applyAppearance() }
                     }
                 }.show()
         }
@@ -190,6 +251,10 @@ class HomeActivity : UIObjectActivity() {
             if (childUsePermitted) openDiscoverApps(this@HomeActivity)
         }
         binding.homeParentSettings.setOnClickListener { openSettings(this) }
+        binding.homeProductHeader.setOnLongClickListener {
+            openSettings(this)
+            true
+        }
         // Never briefly expose child routes based only on a token/enrollment preference. The
         // readiness projection is the authoritative evidence that policy and mandatory controls
         // were actually observed and applied.
@@ -325,6 +390,7 @@ class HomeActivity : UIObjectActivity() {
             reevaluateLockReasonFromCache(this)
             reconcileKioskMode()
             if (redirectToLockScreenIfLocked()) return
+            maybeShowPendingPhotoPreview()
             minimalistAdapter.updateAppsList()
             if (!LauncherPreferences.internal().started()) {
                 LauncherPreferences.internal().started(true)
@@ -390,6 +456,164 @@ class HomeActivity : UIObjectActivity() {
 
     private fun isManagedOwner() =
         getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(packageName)
+
+    private fun chooseLayout(onChanged: () -> Unit) {
+        android.app.AlertDialog.Builder(this).setTitle(R.string.home_product_layout)
+            .setItems(arrayOf(getString(R.string.home_product_icon_size), getString(R.string.home_product_grid_columns))) { _, selected ->
+                if (selected == 0) {
+                    android.app.AlertDialog.Builder(this).setTitle(R.string.home_product_icon_size)
+                        .setSingleChoiceItems(
+                            arrayOf(
+                                getString(R.string.home_product_small),
+                                getString(R.string.home_product_medium),
+                                getString(R.string.home_product_large),
+                            ),
+                            homeAppearance.iconSize,
+                        ) { dialog, size ->
+                            homeAppearance.iconSize = size
+                            onChanged()
+                            dialog.dismiss()
+                        }.show()
+                } else {
+                    val values = intArrayOf(0, 2, 3, 4, 5)
+                    android.app.AlertDialog.Builder(this).setTitle(R.string.home_product_grid_columns)
+                        .setSingleChoiceItems(
+                            arrayOf(
+                                getString(R.string.home_product_auto),
+                                getString(R.string.home_product_two),
+                                getString(R.string.home_product_three),
+                                getString(R.string.home_product_four),
+                                getString(R.string.home_product_five),
+                            ),
+                            values.indexOf(homeAppearance.columns).coerceAtLeast(0),
+                        ) { dialog, choice ->
+                            homeAppearance.columns = values[choice]
+                            onChanged()
+                            dialog.dismiss()
+                        }.show()
+                }
+            }.show()
+    }
+
+    private fun launchPhotoPicker() {
+        if (!childUsePermitted) return
+        try {
+            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } catch (error: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, R.string.home_product_photo_picker_unavailable, Toast.LENGTH_SHORT).show()
+        } catch (error: SecurityException) {
+            Toast.makeText(this, R.string.home_product_photo_picker_unavailable, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Only called after readiness has permitted normal child home and no lock redirect is active. */
+    private fun maybeShowPendingPhotoPreview() {
+        val uri = pendingPhotoUri ?: return
+        if (!childUsePermitted || photoPreviewShowing || LauncherPreferences.mdm().lockReason() != LockReason.NONE) return
+        pendingPhotoUri = null
+        photoPreviewShowing = true
+        showPhotoPreview(uri)
+    }
+
+    private fun chooseAccent(onChanged: () -> Unit) {
+        android.app.AlertDialog.Builder(this).setTitle(R.string.home_product_accent)
+            .setSingleChoiceItems(
+                arrayOf(
+                    getString(R.string.home_product_accent_blue), getString(R.string.home_product_accent_green),
+                    getString(R.string.home_product_accent_purple), getString(R.string.home_product_accent_orange),
+                ), homeAppearance.accent,
+            ) { dialog, accent ->
+                homeAppearance.accent = accent
+                onChanged()
+                dialog.dismiss()
+            }.show()
+    }
+
+    /** A confirmation preview keeps a picked document from becoming wallpaper until the child accepts it. */
+    private fun showPhotoPreview(uri: Uri) {
+        if (!childUsePermitted || LauncherPreferences.mdm().lockReason() != LockReason.NONE) {
+            pendingPhotoUri = uri
+            photoPreviewShowing = false
+            return
+        }
+        val density = resources.displayMetrics.density
+        val ratio = binding.homeMinimalistContainer.width.coerceAtLeast(1).toFloat() /
+            binding.homeMinimalistContainer.height.coerceAtLeast(1)
+        val previewWidth = minOf(280 * density, 320 * density * ratio).toInt().coerceAtLeast(1)
+        val previewHeight = (previewWidth / ratio).toInt().coerceAtLeast(1)
+        CoroutineScope(Dispatchers.IO).launch {
+            val initial = homeAppearance.loadCroppedPhoto(uri, previewWidth, previewHeight, 1)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    photoPreviewShowing = false
+                    return@runOnUiThread
+                }
+                if (!childUsePermitted || LauncherPreferences.mdm().lockReason() != LockReason.NONE) {
+                    pendingPhotoUri = uri
+                    photoPreviewShowing = false
+                    return@runOnUiThread
+                }
+                if (initial == null) {
+                    photoPreviewShowing = false
+                    Toast.makeText(this@HomeActivity, R.string.home_product_photo_unavailable, Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                var focal = 1
+                val image = ImageView(this@HomeActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(previewWidth, previewHeight)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageDrawable(initial)
+                }
+                val hint = TextView(this@HomeActivity).apply {
+                    setPadding(0, (12 * resources.displayMetrics.density).toInt(), 0, 0)
+                    text = getString(R.string.home_product_focus_hint, getString(R.string.home_product_focus_center))
+                }
+                val content = LinearLayout(this@HomeActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(32, 16, 32, 8)
+                    addView(image)
+                    addView(hint)
+                }
+                val dialog = android.app.AlertDialog.Builder(this@HomeActivity)
+                    .setTitle(R.string.home_product_preview_photo)
+                    .setView(content)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.home_product_use_photo, null)
+                    .create()
+                image.setOnClickListener {
+                    focal = (focal + 1) % 3
+                    val focusName = getString(when (focal) {
+                        0 -> R.string.home_product_focus_left
+                        2 -> R.string.home_product_focus_right
+                        else -> R.string.home_product_focus_center
+                    })
+                    hint.text = getString(R.string.home_product_focus_hint, focusName)
+                    val selectedFocal = focal
+                    CoroutineScope(Dispatchers.IO).launch {
+                        val updated = homeAppearance.loadCroppedPhoto(uri, previewWidth, previewHeight, selectedFocal)
+                        runOnUiThread {
+                            if (dialog.isShowing && selectedFocal == focal && updated != null) image.setImageDrawable(updated)
+                        }
+                    }
+                }
+                dialog.setOnShowListener {
+                    dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        if (!childUsePermitted || redirectToLockScreenIfLocked()) {
+                            dialog.dismiss()
+                            photoPreviewShowing = false
+                            return@setOnClickListener
+                        }
+                        homeAppearance.savePhoto(uri, focal)
+                        dialog.dismiss()
+                        photoPreviewShowing = false
+                        recreate()
+                    }
+                }
+                dialog.setOnDismissListener { photoPreviewShowing = false }
+                dialog.show()
+            }
+        }
+    }
 
     private fun retryReadinessIfAllowed() {
         val readiness = binding.homeSetupAction.tag as? SetupReadiness ?: return
