@@ -92,7 +92,6 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
     // Application.onCreate() - this is a retry-until-connected backstop for whenever that hasn't
     // succeeded yet (no auth key configured at startup, transient failure, ...), so createMdmApi
     // below can pick up TsnetClient's SOCKS5 proxy. No-ops if already connected or no key is set.
-    TsnetClient.connectFromPreferences(context)
 
     val api = createMdmApi(serverUrl, deviceToken)
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
@@ -1019,6 +1018,10 @@ internal fun policyFetchFailure(error: Exception): String = when (error) {
  * by an explicit re-enrollment/epoch flow, not by silently re-authorizing old access.
  */
 private fun acceptFetchedPolicy(policy: PolicyResponse): Boolean {
+    if(!validNetworkRules(policy.networkRules)) {
+        Log.w(LOG_TAG,"Rejected invalid network rules")
+        return false
+    }
     if (policy.policyRevision != null && policy.policyRevision < 0) {
         Log.w(LOG_TAG, "Rejected policy with negative revision")
         return false

@@ -25,7 +25,6 @@ import com.kidslauncher.mdm.databinding.ActivityHomeBinding
 import com.kidslauncher.mdm.isUserUnlocked
 import com.kidslauncher.mdm.server.LockReason
 import com.kidslauncher.mdm.server.AppEnforcer
-import com.kidslauncher.mdm.server.TsnetClient
 import com.kidslauncher.mdm.server.reevaluateLockReasonFromCache
 import com.kidslauncher.mdm.openAppsList
 import com.kidslauncher.mdm.openSettings
@@ -261,7 +260,6 @@ class HomeActivity : UIObjectActivity() {
         // either way.
         if (LauncherPreferences.mdm().enrolled()) {
             if (enrollmentListenerDeferred) startListenerAfterEnrollment(this)
-            CoroutineScope(Dispatchers.IO).launch { TsnetClient.connectFromPreferences(this@HomeActivity) }
         }
         refreshSetupReadiness(reconcileIfPending = true)
     }

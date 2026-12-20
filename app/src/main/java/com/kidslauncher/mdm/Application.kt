@@ -68,10 +68,16 @@ class Application : android.app.Application() {
     private val launcherAppsCallback = object : LauncherApps.Callback() {
         override fun onPackageRemoved(p0: String?, p1: UserHandle?) {
             loadApps()
+            if (launcherPreferencesReady) CoroutineScope(Dispatchers.IO).launch {
+                com.kidslauncher.mdm.server.AppNetworkPolicy.restore(this@Application)
+            }
         }
 
         override fun onPackageAdded(p0: String?, p1: UserHandle?) {
             loadApps()
+            if (launcherPreferencesReady) CoroutineScope(Dispatchers.IO).launch {
+                com.kidslauncher.mdm.server.AppNetworkPolicy.restore(this@Application)
+            }
             // Reacts to this specific install immediately (no network round-trip, no waiting on
             // the next sync) - see AppEnforcer.enforceOnNewPackage's own doc comment. Called back
             // on the main thread by default; AppEnforcer.enforceOnNewPackage does DevicePolicyManager

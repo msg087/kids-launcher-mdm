@@ -21,7 +21,6 @@ import com.kidslauncher.mdm.BuildConfig
 import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.copyToClipboard
 import com.kidslauncher.mdm.getDeviceInfo
-import com.kidslauncher.mdm.server.TsnetClient
 import com.kidslauncher.mdm.server.AppEnforcer
 import com.kidslauncher.mdm.server.AppGroups
 import com.kidslauncher.mdm.server.BlockedEventLog
@@ -63,13 +62,6 @@ private fun maskedSecretSummary(value: String?): String {
     return "••••••••$tail"
 }
 
-/** The stored key is deleted once the device joins (see TsnetClient.clearAuthKeyIfJoined). */
-private fun tailscaleAuthKeySummary(context: Context, value: String?): String =
-    if (value.isNullOrBlank() && TsnetClient.hasSavedIdentity(context)) {
-        "Joined - key removed from this phone after setup"
-    } else {
-        maskedSecretSummary(value)
-    }
 
 /**
  * The [SettingsFragmentLauncher] holds all of the app's settings on a single screen.
@@ -158,19 +150,6 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
             true
         }
 
-        val tailscaleAuthKey = findPreference<Preference>(mdm.keys().tailscaleAuthKey())
-        tailscaleAuthKey?.summary = tailscaleAuthKeySummary(requireContext(), mdm.tailscaleAuthKey())
-        tailscaleAuthKey?.setOnPreferenceClickListener {
-            showEditTextDialog(
-                requireContext(),
-                getString(R.string.settings_mdm_tailscale_auth_key),
-                currentValue = null,
-            ) { value ->
-                mdm.tailscaleAuthKey(value)
-                tailscaleAuthKey.summary = maskedSecretSummary(value)
-            }
-            true
-        }
 
         val scanSetupQr = findPreference<Preference>("settings_mdm_scan_setup_qr")
         scanSetupQr?.setOnPreferenceClickListener {
@@ -197,7 +176,10 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
         }
 
         findPreference<Preference>("settings_mdm_play_signin")?.setOnPreferenceClickListener {
-            startActivity(Intent(requireContext(), PlaySignInActivity::class.java))
+            // This private child continues the PIN-gated flow. Without this flag Android
+            // calls SettingsActivity.onUserLeaveHint() before the child checks the PIN session.
+            startActivity(Intent(requireContext(), PlaySignInActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION))
             true
         }
 
@@ -463,8 +445,6 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
                     // summary should reflect that instead of falsely showing "Not set".
                     val mdm = LauncherPreferences.mdm()
                     findPreference<Preference>(mdm.keys().serverUrl())?.summary = mdm.serverUrl()
-                    findPreference<Preference>(mdm.keys().tailscaleAuthKey())?.summary =
-                        tailscaleAuthKeySummary(context, mdm.tailscaleAuthKey())
                 }.onFailure { e ->
                     Toast.makeText(
                         context,

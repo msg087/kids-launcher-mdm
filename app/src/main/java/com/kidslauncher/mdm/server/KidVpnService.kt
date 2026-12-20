@@ -115,12 +115,13 @@ class KidVpnService : VpnService() {
             Log.w(LOG_TAG, "Management DNS will use the system resolver", e)
         }
         instance = this
+        AppNetworkPolicy.restore(applicationContext)
         DnsFilterEngine.loadFromDisk(applicationContext)
         if (LauncherPreferences.mdm().vpnFilterEnabled()) startVpn()
     }
 
     /** Apps the current tunnel leaves out (see [bypassPackages]) - main thread only. */
-    private var appliedBypass: List<String> = emptyList()
+    @Volatile private var appliedBypass: List<String> = emptyList()
 
     /** [start] on an already-running service (and every delivered start) - main thread, like
      * every other touch of [pfd]. Brings the tunnel up, or rebuilds it when the apps it should
@@ -149,13 +150,13 @@ class KidVpnService : VpnService() {
     /** The parent's skip-the-filter apps that are installed here, sorted - what
      * `addDisallowedApplication` will actually accept. Never the launcher itself. */
     private fun installedBypassPackages(): List<String> {
-        val json = LauncherPreferences.mdm().vpnBypassPackagesJson() ?: return emptyList()
+        val json = LauncherPreferences.mdm().vpnBypassPackagesJson() ?: "[]"
         val packages = try {
             ServerJson.decodeFromString<List<String>>(json)
         } catch (e: Exception) {
             return emptyList()
         }
-        return packages.filter { it != packageName && isInstalled(it) }.sorted()
+        return (packages + AppNetworkPolicy.blockedPackages()).filter { it != packageName && isInstalled(it) }.distinct().sorted()
     }
 
     private fun isInstalled(pkg: String): Boolean = try {
@@ -196,6 +197,7 @@ class KidVpnService : VpnService() {
                 .addAddress(VPN_INTERFACE_ADDRESS, 32)
                 .addDnsServer(FAKE_DNS_SERVER)
                 .addRoute(FAKE_DNS_SERVER, 32)
+                .allowFamily(android.system.OsConstants.AF_INET6)
                 .setMtu(MTU)
                 .setBlocking(true)
             val bypass = installedBypassPackages()
@@ -423,6 +425,12 @@ class KidVpnService : VpnService() {
     }
 
     companion object {
+        fun isTunnelCurrent(): Boolean = instance?.let {
+            it.pfd!=null && it.appliedBypass==it.installedBypassPackages()
+        } ?: false
+        fun appliedFirewallExclusions(): Set<String>? = instance?.let {
+            if(it.pfd==null) null else it.appliedBypass.toSet()
+        }
         /** The running service, between [onCreate]'s `startForeground()` and [onDestroy] - see
          * [start] and [stop]. Written on the main thread, read from whatever thread
          * [AppEnforcer.apply] runs on. */

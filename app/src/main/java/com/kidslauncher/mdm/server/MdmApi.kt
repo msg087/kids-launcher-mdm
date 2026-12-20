@@ -166,10 +166,8 @@ interface MdmApi {
 }
 
 /** [token] is omitted for the enroll-only call (no token exists yet); pass it for every
- * subsequent authenticated call. Routes through [TsnetClient]'s embedded-tailnet SOCKS5 proxy
- * whenever one is running, so calls reach the server over the tailnet without needing the
- * standalone Tailscale app - falls back to the device's normal network path (plain internet
- * routing, whatever that resolves to) if tsnet hasn't connected yet, same as before this existed. */
+ * subsequent authenticated call. Public origins use the ordinary HTTPS transport even if an
+ * old private-transport configuration exists. Only the ordinary HTTPS transport is used. */
 fun createMdmApi(baseUrl: String, token: String? = null): MdmApi {
     val origin = baseUrl.toHttpUrl()
     val clientBuilder = OkHttpClient.Builder()
@@ -204,10 +202,10 @@ fun createMdmApi(baseUrl: String, token: String? = null): MdmApi {
         .create(MdmApi::class.java)
 }
 
-internal fun OkHttpClient.Builder.configureManagementTransport(host: String) {
-    val proxy = TsnetClient.proxy()
-    if (proxy != null) proxy(proxy)
-    else dns(ManagementDns(host) { name -> KidVpnService.managementDnsNetwork()?.getAllByName(name)?.toList() })
+internal fun OkHttpClient.Builder.configureManagementTransport(
+    host: String,
+) {
+    dns(ManagementDns(host) { name -> KidVpnService.managementDnsNetwork()?.getAllByName(name)?.toList() })
 }
 
 /** Only the configured management origin may use the uplink's resolver. TLS still verifies
@@ -218,7 +216,7 @@ internal class ManagementDns(
     private val uplinkLookup: (String) -> List<InetAddress>?,
 ) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
-        if (hostname.equals(host, ignoreCase = true) && !hostname.endsWith(".ts.net", ignoreCase = true)) {
+        if (hostname.equals(host, ignoreCase = true)) {
             try {
                 uplinkLookup(hostname)?.takeIf { it.isNotEmpty() }?.let { return it }
             } catch (_: UnknownHostException) {

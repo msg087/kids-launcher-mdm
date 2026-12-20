@@ -37,9 +37,6 @@ suspend fun performLockedCheck(context: Context, reportLocation: Boolean) = lock
     // setup gate as the normal sync path.
     if (!androidSetupComplete(context)) return@withLock
     val credentials = BootState.credentials(context) ?: return@withLock
-    if (BootState.usesPrivateTransport(credentials)) {
-        TsnetClient.connectFromPreferences(context)
-    }
 
     val api = createMdmApi(credentials.serverUrl, credentials.deviceToken)
     val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager

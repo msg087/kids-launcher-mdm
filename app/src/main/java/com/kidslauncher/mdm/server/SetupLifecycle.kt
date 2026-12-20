@@ -91,7 +91,7 @@ internal object SetupLifecycle {
     ): SetupOperation? {
         val origin = canonicalHttpsOrigin(serverUrl) ?: return null
         if (!validEnrollmentCode(enrollmentCode) || !recoveryProof.matches(Regex("^[0-9a-f]{64}$"))) return null
-        return SetupOperation(origin, enrollmentCode, tailscaleAuthKey, recoveryProof, nowMs)
+        return SetupOperation(origin, enrollmentCode, "", recoveryProof, nowMs)
     }
 
     fun expired(operation: SetupOperation, nowMs: Long) =

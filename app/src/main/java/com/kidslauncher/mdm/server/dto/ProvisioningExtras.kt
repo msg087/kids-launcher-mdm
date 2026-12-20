@@ -28,7 +28,7 @@ data class ProvisioningExtras(
             if (serverUrl.isBlank() || enrollmentCode.isBlank()) return null
             return ProvisioningExtras(
                 serverUrl = serverUrl,
-                tailscaleAuthKey = bundle.getString("tailscale_auth_key").orEmpty(),
+                tailscaleAuthKey = "", // Accept old QR payloads, but never use the obsolete key.
                 enrollmentCode = enrollmentCode,
             )
         }
@@ -53,7 +53,7 @@ data class ProvisioningExtras(
             if (serverUrl.isBlank() || enrollmentCode.isBlank()) return null
             return ProvisioningExtras(
                 serverUrl = serverUrl,
-                tailscaleAuthKey = extras.optString("tailscale_auth_key"),
+                tailscaleAuthKey = "",
                 enrollmentCode = enrollmentCode,
             )
         }

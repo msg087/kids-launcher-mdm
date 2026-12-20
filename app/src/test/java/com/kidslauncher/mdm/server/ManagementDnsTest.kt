@@ -17,11 +17,11 @@ class ManagementDnsTest {
         assertEquals(address, dns.lookup("mdm.example"))
     }
 
-    @Test fun otherHostsAndTailnetNamesDoNotUseManagementException() {
+    @Test fun otherHostsDoNotUseManagementException() {
         val system = object : Dns {
             override fun lookup(hostname: String) = address
         }
-        for ((origin, lookup) in listOf("mdm.example" to "other.example", "device.ts.net" to "device.ts.net")) {
+        for ((origin, lookup) in listOf("mdm.example" to "other.example")) {
             val dns = ManagementDns(origin, system) { error("unexpected uplink lookup: $it") }
             assertEquals(address, dns.lookup(lookup))
         }

@@ -157,8 +157,12 @@ class SettingsActivity : UIObjectActivity() {
         super.onPause()
     }
 
-    override fun onStop() {
-        super.onStop()
+    override fun onRestart() {
+        super.onRestart()
+        if (requiresParentAuthorization() && !ParentAuthorization.hasValidSession()) {
+            binding.root.visibility = View.INVISIBLE
+            pinGateShown = false
+        }
     }
 
     override fun setOnClicks() {

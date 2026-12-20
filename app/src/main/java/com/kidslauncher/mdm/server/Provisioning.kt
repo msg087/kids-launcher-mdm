@@ -52,7 +52,7 @@ private object SetupStore {
         SetupOperation(
             serverUrl = value.getString("server_url"),
             enrollmentCode = value.getString("enrollment_code"),
-            tailscaleAuthKey = value.optString("tailscale_auth_key"),
+            tailscaleAuthKey = "", // Old persisted/QR transport credentials are ignored.
             recoveryProof = value.getString("recovery_proof"),
             savedAtMs = value.getLong("saved_at_ms"),
             phase = SetupPhase.valueOf(value.getString("phase")),
@@ -81,7 +81,6 @@ private object SetupStore {
                 val json = JSONObject()
                     .put("server_url", operation.serverUrl)
                     .put("enrollment_code", operation.enrollmentCode)
-                    .put("tailscale_auth_key", operation.tailscaleAuthKey)
                     .put("recovery_proof", operation.recoveryProof)
                     .put("saved_at_ms", operation.savedAtMs)
                     .put("phase", operation.phase.name)
@@ -254,11 +253,8 @@ private suspend fun reconcileProvisioningLocked(context: Context): Result<Unit> 
         SetupStore.write(context, operation)
         val mdm = LauncherPreferences.mdm()
         mdm.serverUrl(operation.serverUrl)
-        if (operation.tailscaleAuthKey.isNotBlank()) mdm.tailscaleAuthKey(operation.tailscaleAuthKey)
         try {
-            // Private transport is optional: connection failure must not make ordinary HTTPS
-            // impossible. createMdmApi selects tsnet only if it is actually available.
-            if (operation.tailscaleAuthKey.isNotBlank()) TsnetClient.connectFromPreferences(context)
+            // Enrollment uses the configured public HTTPS origin.
             val response = createMdmApi(operation.serverUrl).enroll(
                 EnrollRequest(operation.enrollmentCode, operation.recoveryProof),
             )

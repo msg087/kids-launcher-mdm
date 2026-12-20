@@ -119,7 +119,7 @@ object OfflineOverride {
             expiresAtWallMs = System.currentTimeMillis() + OVERRIDE_DURATION_MS,
             usedPendingReport = true,
         )
-        AppEnforcer.apply(context, null)
+        AppEnforcer.apply(context, cachedPolicy())
     }
 
     private fun hexToBytes(hex: String): ByteArray = ByteArray(hex.length / 2) { i ->

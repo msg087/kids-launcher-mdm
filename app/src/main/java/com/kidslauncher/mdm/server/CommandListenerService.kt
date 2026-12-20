@@ -263,14 +263,6 @@ class CommandListenerService : Service() {
         // In normal mode HomeActivity brings tsnet up; in locked mode nothing else will, so this
         // does it first (off the main thread - it blocks for up to 30s). A failure just means the
         // stream below fails too and scheduleReconnect() retries both.
-        if (lockedMode && BootState.usesPrivateTransport(credentials) && !TsnetClient.connected) {
-            val generation = streamGeneration
-            scope.launch {
-                TsnetClient.connectFromPreferences(applicationContext)
-                handler.post { if (generation == streamGeneration) openStream(credentials) }
-            }
-            return
-        }
         openStream(credentials)
     }
 

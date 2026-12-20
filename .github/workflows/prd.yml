@@ -16,13 +16,21 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Restore Gradle downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2
+          key: launcher-gradle-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-${{ hashFiles('**/*.gradle.kts', 'gradle/libs.versions.toml', 'gradle.properties') }}
+          restore-keys: |
+            launcher-gradle-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-
       - name: Build and test unsigned release
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           [[ "$GITHUB_REF_NAME" =~ ^prd-v[0-9]+(\.[0-9]+)+$ ]]
           git merge-base --is-ancestor HEAD refs/remotes/origin/master
-          bash .github/build-tsnet.sh
           bash gradlew :app:testReleaseUnitTest :app:assembleRelease
       - name: Check package, version and native architectures
         run: |
@@ -39,8 +47,8 @@ jobs:
               raise SystemExit(f"Tag {tag} does not match APK versionName {version} (versionCode {code}); expected prd-v{version}.")
           if int(code) <= 0:
               raise SystemExit(f"Invalid APK versionCode: {code}")
-          abis = re.search(r'^native-code: (.+)$', text, re.M).group(1)
-          assert {'armeabi-v7a','arm64-v8a','x86_64'} <= set(re.findall(r"'([^']+)'", abis))
+          # The launcher is JVM-only after embedded private transport removal.
+          # Do not require native ABIs from a library that is no longer packaged.
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

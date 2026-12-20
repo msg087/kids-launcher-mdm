@@ -330,7 +330,6 @@ object AppEnforcer {
         // An override deliberately opens the device. In contrast, no accepted policy is protected
         // setup: no optional package is authorized until an active/legacy policy arrives.
         val effectivePolicy = if (overrideActive) null else policy
-        AppNetworkPolicy.configure(context, effectivePolicy?.networkRules.orEmpty())
 
         enforceDefaultHome(dpm, admin, context)
 
@@ -357,7 +356,14 @@ object AppEnforcer {
         val vpnFilterEnabled = if (overrideActive) false else (policy?.vpnFilterEnabled ?: true)
         // Kept as last synced when there's no policy (offline, or before the first sync).
         policy?.let { cacheVpnBypassPackages(it.vpnBypassPackages) }
+        val recoveryUntil=when {
+            LauncherPreferences.mdm().restrictionsPaused() -> Long.MAX_VALUE
+            OfflineOverride.isActive() -> LauncherPreferences.mdm().offlineOverrideExpiresAt()
+            else -> 0L
+        }
+        AppNetworkPolicy.configure(context, policy?.networkRules.orEmpty(),recoveryUntil)
         applyVpnRestrictions(context, dpm, admin, vpnFilterEnabled)
+        recordControl(AppNetworkPolicy.observation(context))
 
         applyPrivateDnsLock(dpm, admin)
 
@@ -754,7 +760,13 @@ object AppEnforcer {
         vpnFilterEnabled: Boolean,
     ) {
         LauncherPreferences.mdm().vpnFilterEnabled(vpnFilterEnabled)
+        BootState.prefs(context).edit().putBoolean("dnsFilterEnabled",vpnFilterEnabled).apply()
         try {
+            if (AppNetworkPolicy.enabled(context)) {
+                LauncherPreferences.mdm().vpnFilterEnabled(true)
+                AppNetworkPolicy.enforceVpn(context)
+                return
+            }
             if (vpnFilterEnabled) {
                 dpm.setAlwaysOnVpnPackage(admin, context.packageName, false)
                 KidVpnService.start(context)

@@ -65,10 +65,7 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.findByName("release")
-            // Off deliberately: R8 shrinking can strip gomobile's tsnet glue classes, which are
-            // only ever reached from native code via JNI - a crash there on a pinned Device Owner
-            // launcher has no fallback Home app to land in. Keeps release behavior identical to
-            // the debug builds every feature was live-tested on.
+            // Keep existing release behavior; shrinking is a separate qualification change.
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -121,11 +118,6 @@ android {
 }
 
 dependencies {
-    // Built by CI (see .github/workflows/android.yml's "Build tsnet.aar with
-    // gomobile" step, and mobile/go.mod) - not checked in, since it's a
-    // multi-hundred-MB Go-toolchain build artifact. Gives the launcher its
-    // own embeddable tailnet connection - see CLAUDE.md.
-    implementation(files("libs/tsnet.aar"))
     // IP/UDP packet parsing+construction (with automatic checksum/length
     // correction) and DNS message parsing, for KidVpnService's local packet
     // filter - same libraries (and versions, for pcap4j) DNS66 uses for this

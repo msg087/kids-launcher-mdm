@@ -32,10 +32,8 @@ class LockedBootReceiver : BroadcastReceiver() {
             return
         }
         val credentials = BootState.credentials(context)
-        if (credentials == null ||
-            (BootState.usesPrivateTransport(credentials) && !TsnetClient.hasSavedIdentity(context))
-        ) {
-            Log.i(LOG_TAG, "Not enrolled or private transport identity unavailable - nothing to start")
+        if (credentials == null) {
+            Log.i(LOG_TAG, "Not enrolled - nothing to start")
             return
         }
         CommandListenerService.start(context)

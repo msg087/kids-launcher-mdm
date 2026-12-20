@@ -4,6 +4,10 @@ import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.server.dto.PolicyResponse
 import java.security.MessageDigest
 
+internal fun validNetworkRules(rules:Map<String,Int>):Boolean = rules.size<=4096 && rules.all { (pkg,minutes)->
+    minutes in -1..1440 && (pkg=="*" || (pkg.length<=255 && pkg.matches(Regex("[A-Za-z0-9_$]+(?:\\.[A-Za-z0-9_$]+)+"))))
+}
+
 /** Binds accepted policy to the current server URL + enrollment token without duplicating either. */
 internal fun policyAuthorityIdentity(serverUrl: String?, deviceToken: String?): String? {
     if (serverUrl.isNullOrBlank() || deviceToken.isNullOrBlank()) return null

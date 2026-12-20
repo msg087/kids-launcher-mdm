@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Debug-only instrumentation lives in the owner APK so protected setup cannot
+         hide the test controller while diagnosing enrollment/access interactions. -->
+    <instrumentation android:name="com.kidslauncher.mdm.test.NetworkInstrumentation"
+        android:targetPackage="com.kidslauncher.mdm.debug" />
+</manifest>

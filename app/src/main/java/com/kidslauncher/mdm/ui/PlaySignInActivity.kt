@@ -14,12 +14,12 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.preferences.LauncherPreferences
 import com.kidslauncher.mdm.server.ParentAuthorization
 import com.kidslauncher.mdm.server.createMdmApi
 import com.kidslauncher.mdm.server.dto.PlaySignInRequest
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,7 +57,7 @@ class PlaySignInActivity : AppCompatActivity() {
         override fun run() {
             if (sent) return
             checkForToken()
-            handler.postDelayed(this, 1000)
+            if (!sent && !isFinishing) handler.postDelayed(this, 1000)
         }
     }
 
@@ -99,13 +99,20 @@ class PlaySignInActivity : AppCompatActivity() {
         cookies.setAcceptThirdPartyCookies(webView, true)
         // Start from a clean slate so an old session can't hand over the wrong account.
         clearGoogleData {
-            webView.loadUrl(EMBEDDED_SETUP_URL)
-            handler.postDelayed(pollForToken, 1000)
+            if (!isFinishing && !isDestroyed) {
+                webView.loadUrl(EMBEDDED_SETUP_URL)
+                handler.postDelayed(pollForToken, 1000)
+            }
         }
     }
 
     private fun checkForToken() {
-        if (sent) return
+        if (sent || isFinishing || isDestroyed) return
+        if (!ParentAuthorization.hasValidSession()) {
+            Toast.makeText(this, R.string.settings_gate_session_expired, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         val token = CookieManager.getInstance().getCookie(GOOGLE_ACCOUNTS_URL)
             ?.split(";")
             ?.map { it.trim() }
@@ -124,7 +131,7 @@ class PlaySignInActivity : AppCompatActivity() {
         val mdm = LauncherPreferences.mdm()
         val serverUrl = mdm.serverUrl()
         val deviceToken = mdm.deviceToken()
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val (ok, message) = if (serverUrl.isNullOrBlank() || deviceToken.isNullOrBlank()) {
                 false to getString(R.string.play_signin_not_enrolled)
             } else {
@@ -164,10 +171,18 @@ class PlaySignInActivity : AppCompatActivity() {
         }
     }
 
+    override fun onUserLeaveHint() {
+        ParentAuthorization.invalidate()
+        finish()
+        super.onUserLeaveHint()
+    }
+
     override fun onDestroy() {
         handler.removeCallbacks(pollForToken)
-        clearGoogleData {}
-        webView.destroy()
+        if (::webView.isInitialized) {
+            clearGoogleData {}
+            webView.destroy()
+        }
         super.onDestroy()
     }
 }
