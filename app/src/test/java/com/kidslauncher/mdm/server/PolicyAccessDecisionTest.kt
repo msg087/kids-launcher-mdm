@@ -6,6 +6,65 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PolicyAccessDecisionTest {
+    @Test fun `Play background services require compatibility and verified containment and stop on exit`() {
+        assertTrue(playBackgroundAllowed(true, true))
+        assertFalse(playBackgroundAllowed(false, true))
+        assertFalse(playBackgroundAllowed(true, false))
+        assertFalse(playBackgroundAllowed(true, true, true))
+        assertTrue(preservePlayInstallation("com.android.vending"))
+        assertFalse(preservePlayInstallation(null))
+        assertFalse(preservePlayInstallation("com.kidslauncher.mdm"))
+    }
+    @Test fun `approved hidden LEGO recovers visibility before suspension is queried`() {
+        val pkg = "com.lego.supermario"
+        val policy = PolicyResponse(policyState = "active", appAccessMode = POLICY_ACCESS_ALLOWLIST,
+            allowlist = listOf(pkg), policyRevision = 42)
+        assertTrue(PolicyAccessDecision.from(policy).allows(pkg))
+        var hidden = true
+        var suspended = true
+        restorePackageVisibility(false, { hidden }, { hidden = false })
+        // Models PackageManager throwing while a package remains hidden.
+        val observed = runCatching {
+            check(!hidden) { "NameNotFoundException" }
+            suspended
+        }.getOrNull()
+        assertTrue(observed == true)
+        suspended = suspendForChildAccess(pkg, true, false, false)
+        assertTrue(packageStatesMatch(false, false, hidden, suspended))
+        assertTrue(suspendForChildAccess(pkg, true, false, true))
+        assertFalse(packageStatesMatch(false, false, false, null))
+        assertFalse(packageStatesMatch(false, false, true, true))
+    }
+    @Test fun `visibility restoration does not expose unapproved packages`() {
+        var changed = false
+        restorePackageVisibility(true, { true }, { changed = true })
+        assertFalse(changed)
+    }
+    @Test fun `protected dependencies exclude broad defaults but retain explicit denials`() {
+        assertFalse(broadPermissionApplies("com.android.settings",false))
+        assertFalse(broadPermissionApplies("com.android.vending",false))
+        assertTrue(broadPermissionApplies("com.android.settings",true))
+        assertTrue(broadPermissionApplies("com.android.vending",true))
+        assertTrue(broadPermissionApplies("school.app",false))
+    }
+    @Test fun `unmanaged and restored permissions are not failed denials`() {
+        for(outcome in listOf("applied","unchanged","not_applicable","unmanaged","restored"))
+            assertFalse(permissionOutcomeBlocksCompliance(outcome))
+        for(outcome in listOf("refused","failed","unsupported","pending"))
+            assertTrue(permissionOutcomeBlocksCompliance(outcome))
+    }
+    @Test fun `play compatibility requires every containment observation`() {
+        assertTrue(googleContainmentVerified(true,true,false,true))
+        assertFalse(googleContainmentVerified(false,true,false,true))
+        assertFalse(googleContainmentVerified(true,false,false,true))
+        assertFalse(googleContainmentVerified(true,true,true,true))
+        assertFalse(googleContainmentVerified(true,true,false,false))
+    }
+    @Test fun `narrow google maintenance does not lift uninstall protection`() {
+        assertTrue(uninstallProtectionRequired(wideRecovery=false,pendingRemoval=false))
+        assertFalse(uninstallProtectionRequired(wideRecovery=false,pendingRemoval=true))
+        assertFalse(uninstallProtectionRequired(wideRecovery=true,pendingRemoval=false))
+    }
     @Test fun `google parent lease is not recovered from a durable restore marker`() {
         assertFalse(parentGoogleLeaseValid(0,1))
         assertTrue(parentGoogleLeaseValid(300_000,299_999))

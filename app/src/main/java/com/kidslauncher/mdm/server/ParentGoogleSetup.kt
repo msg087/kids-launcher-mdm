@@ -36,18 +36,34 @@ internal object ParentGoogleSetup {
     }
     fun close(context:Context) {
         deadline=0
+        ParentAuthorization.invalidate()
+        val prefs=BootState.prefs(context)
+        if(!prefs.getBoolean(MARKER,false)) return
+        // Arm retry BEFORE restoration: Binder failures or process death must leave recoverable work.
+        runCatching { context.getSystemService(AlarmManager::class.java)
+            .setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,SystemClock.elapsedRealtime()+30_000,alarm(context)) }
         val cancel=cancelAuthentication
         cancelAuthentication=null
-        cancel?.invoke()
-        context.getSystemService(AlarmManager::class.java).cancel(alarm(context))
+        runCatching { cancel?.invoke() }
         if(!com.kidslauncher.mdm.launcherPreferencesReady) { restoreLocked(context);return }
+        try {
         AppNetworkPolicy.restore(context)
         reevaluateLockReasonFromCache(context)
-        AppEnforcer.apply(context,cachedPolicy())
+        val policy=cachedPolicy()
+        val permissions=AppEnforcer.apply(context,policy)
         context.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        BootState.prefs(context).edit().remove(MARKER).commit()
-        ParentAuthorization.invalidate()
+        val accountBlocked=context.getSystemService(android.os.UserManager::class.java)
+            .hasUserRestriction(android.os.UserManager.DISALLOW_MODIFY_ACCOUNTS)
+        val restored=AppEnforcer.verifiedGoogleContainment(context,policy) && accountBlocked &&
+            permissions.none { permissionOutcomeBlocksCompliance(it.outcome) } &&
+            AppEnforcer.mandatorySetupFailure(context,policy)==null
+        if(restored && prefs.edit().remove(MARKER).commit()) {
+            context.getSystemService(AlarmManager::class.java).cancel(alarm(context))
+        }
+        } catch(e:Exception) {
+            android.util.Log.e("ParentGoogleSetup","Child restoration pending; durable retry retained",e)
+        }
     }
     fun registerCancellation(cancel:()->Unit) {
         if(isActive()) cancelAuthentication=cancel else cancel()

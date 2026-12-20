@@ -21,4 +21,9 @@ data class InstalledApp(
     val accessClass: String? = null,
     val observedHidden: Boolean? = null,
     val observedSuspended: Boolean? = null,
+    val installerPackage: String? = null,
+    val versionName: String? = null,
+    val versionCode: Long? = null,
+    val observedEnabled: Boolean? = null,
+    val accessRestriction: String? = null,
 )

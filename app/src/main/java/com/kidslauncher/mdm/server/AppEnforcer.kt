@@ -272,6 +272,64 @@ object AppEnforcer {
             kioskConfigurationFailure(context, policy) == null
     }
 
+    internal fun verifiedGoogleContainment(context:Context,policy:PolicyResponse?):Boolean {
+        if(policy==null || !policy.kioskDesired || ParentGoogleSetup.isActive() ||
+            OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return false
+        val access=PolicyAccessDecision.from(policy)
+        if(access.unrestricted || access.protectedSetup) return false
+        return runCatching {
+            val dpm=context.getSystemService(DevicePolicyManager::class.java)
+            val admin=ComponentName(context,MdmDeviceAdminReceiver::class.java)
+            val flags=dpm.getLockTaskFeatures(admin)
+            googleContainmentVerified(kioskConfigurationFailure(context,policy)==null,
+                flags and DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK != 0 &&
+                    flags and DevicePolicyManager.LOCK_TASK_FEATURE_KEYGUARD != 0,
+                dpm.getLockTaskPackages(admin).any { it in PARENT_ONLY_PACKAGES },
+                observedLockTaskMode(context)=="locked")
+        }.getOrDefault(false)
+    }
+
+    internal fun enforceGoogleContainment(context:Context,force:Boolean=false) {
+        if(OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return
+        val policy=cachedPolicy()
+        val backgroundAllowed = playBackgroundAllowed(policy?.googlePlayCompatibility == true,
+            verifiedGoogleContainment(context,policy), force)
+        try {
+            val dpm=context.getSystemService(DevicePolicyManager::class.java)
+            val admin=ComponentName(context,MdmDeviceAdminReceiver::class.java)
+            val pm = context.packageManager
+            if (!dpm.isDeviceOwnerApp(context.packageName)) return
+            if (backgroundAllowed) {
+                val info = pm.getApplicationInfo(PLAY_STORE_PACKAGE, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+                if (info.flags and ApplicationInfo.FLAG_INSTALLED == 0) dpm.enableSystemApp(admin, PLAY_STORE_PACKAGE)
+                if (dpm.isApplicationHidden(admin, PLAY_STORE_PACKAGE)) dpm.setApplicationHidden(admin, PLAY_STORE_PACKAGE, false)
+                if (!info.enabled) {
+                    // Some OEMs protect this setting even from Device Owner. Report refusal;
+                    // never pretend that an unavailable Play client is compatible.
+                    pm.setApplicationEnabledSetting(PLAY_STORE_PACKAGE, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, 0)
+                }
+            }
+            // Do not query suspension before unhiding: hidden packages may not resolve.
+            val desiredSuspended = !backgroundAllowed
+            if (runCatching { pm.isPackageSuspended(PLAY_STORE_PACKAGE) }.getOrNull() != desiredSuspended)
+                dpm.setPackagesSuspended(admin,arrayOf(PLAY_STORE_PACKAGE),desiredSuspended)
+            val suspended=pm.isPackageSuspended(PLAY_STORE_PACKAGE)
+            val hidden=dpm.isApplicationHidden(admin,PLAY_STORE_PACKAGE)
+            val info=pm.getApplicationInfo(PLAY_STORE_PACKAGE,PackageManager.MATCH_UNINSTALLED_PACKAGES)
+            val ready=info.enabled && info.flags and ApplicationInfo.FLAG_INSTALLED != 0 && !hidden && !suspended
+            recordControl(EnforcementControlResult("play_foreground_containment",
+                if(backgroundAllowed) "background_available; storefront_blocked_by_verified_lock_task" else "suspended",
+                if(if(backgroundAllowed) ready else suspended) "applied" else "refused",
+                observed="enabled=${info.enabled} hidden=$hidden suspended=$suspended",
+                detail="compatibility=${policy?.googlePlayCompatibility} containment=${!force && verifiedGoogleContainment(context,policy)}"))
+        } catch(_:PackageManager.NameNotFoundException) {
+            recordControl(EnforcementControlResult("play_foreground_containment","client_available","not_applicable",
+                detail="Google Play client not installed or not visible"))
+        } catch(e:Exception) {
+            recordControl(EnforcementControlResult("play_foreground_containment","suspended","failed",detail=e.javaClass.simpleName))
+        }
+    }
+
     private fun kioskConfigurationFailure(context: Context, policy: PolicyResponse): String? {
         val dpm = context.getSystemService(DevicePolicyManager::class.java)
         return try {
@@ -371,9 +429,10 @@ object AppEnforcer {
         restoreAllowedSystemApps(dpm, admin, context, policy?.allowlist?.filterNot { it == SETTINGS_PACKAGE })
 
         // Allowlist (hide + suspend) and app groups (suspend only) - see applyPackageStates.
-        AppGroups.enforce(context, effectivePolicy)
-
         applyKioskState(context, dpm, admin, effectivePolicy)
+        // Package recovery must use the newly verified kiosk configuration, not the old one.
+        AppGroups.enforce(context, effectivePolicy)
+        enforceGoogleContainment(context)
 
         applyRadioRestrictions(dpm, admin, childMode = !overrideActive)
 
@@ -449,8 +508,17 @@ object AppEnforcer {
 
         for (packageName in controllablePackages(context)) {
             if (packageName == ownPackage) continue
+            // Play background availability is independent of child app approval and groups.
+            // Dedicated reconciliation below owns its unhide/unsuspend/readback.
+            if (packageName == PLAY_STORE_PACKAGE &&
+                !OfflineOverride.isActive() && !LauncherPreferences.mdm().restrictionsPaused()) {
+                applyUninstallProtection(dpm,admin,packageName,
+                    uninstallProtectionRequired(false,packageName in effectivePolicy?.packagesToUninstall.orEmpty()))
+                continue
+            }
             applyUninstallProtection(dpm,admin,packageName,
-                !access.parentMaintenance && packageName !in effectivePolicy?.packagesToUninstall.orEmpty())
+                uninstallProtectionRequired(OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused(),
+                    packageName in effectivePolicy?.packagesToUninstall.orEmpty()))
 
             val notAllowed = !access.allows(packageName)
             // Keep Play installed, but do not promise Billing/Play Pass compatibility.
@@ -458,16 +526,21 @@ object AppEnforcer {
             // The default dialer is group-blockable like any other app, at the parent's request
             // (v0.54.1) - see this repo's CLAUDE.md on what that means for calls.
             val shouldBeSuspended = suspendForChildAccess(packageName,!notAllowed,
-                effectivePolicy?.googlePlayCompatibility==true && observedLockTaskMode(context)=="locked",
+                effectivePolicy?.googlePlayCompatibility==true && verifiedGoogleContainment(context,effectivePolicy),
                 packageName in groupBlocked)
-            val (currentlySuspended, currentlyHidden) = try {
-                pm.isPackageSuspended(packageName) to dpm.isApplicationHidden(admin, packageName)
-            } catch (e: PackageManager.NameNotFoundException) {
-                continue
-            } catch (e: Exception) {
-                Log.w(LOG_TAG, "Couldn't read suspended/hidden state of $packageName", e)
-                continue
+            // Hidden packages can be invisible to isPackageSuspended. Restore visibility
+            // first; a failed suspension query must never skip mandatory unhide recovery.
+            if (!shouldBeHidden) {
+                try {
+                    restorePackageVisibility(shouldBeHidden,
+                        { dpm.isApplicationHidden(admin, packageName) },
+                        { dpm.setApplicationHidden(admin, packageName, false); Unit })
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "Unhide recovery failed for $packageName", e)
+                }
             }
+            val currentlyHidden = runCatching { dpm.isApplicationHidden(admin, packageName) }.getOrNull()
+            val currentlySuspended = runCatching { pm.isPackageSuspended(packageName) }.getOrNull()
 
             // Both calls can fail *without* throwing - setPackagesSuspended returns the subset of
             // package names it couldn't act on (some privileged/protected system packages
@@ -525,7 +598,18 @@ object AppEnforcer {
                     ))
                 }
             }
+            val hidden = runCatching { dpm.isApplicationHidden(admin, packageName) }.getOrNull()
+            val suspended = runCatching { pm.isPackageSuspended(packageName) }.getOrNull()
+            if (!packageStatesMatch(shouldBeHidden, shouldBeSuspended, hidden, suspended)) recordControl(EnforcementControlResult(
+                control = "package_access:$packageName",
+                desired = "hidden=$shouldBeHidden suspended=$shouldBeSuspended",
+                outcome = "refused",
+                observed = "hidden=$hidden suspended=$suspended",
+                detail = "revision=${effectivePolicy?.policyRevision} reason=" +
+                    if (notAllowed) "not_approved_by_accepted_policy" else if (packageName in groupBlocked) "app_group_blocked" else "approved",
+            ))
         }
+        enforceGoogleContainment(context)
     }
 
     /**
@@ -959,11 +1043,18 @@ object AppEnforcer {
         )
         if (OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return
 
-        if(packageName==PLAY_STORE_PACKAGE && cachedPolicy()?.googlePlayCompatibility==true &&
-            observedLockTaskMode(context)=="locked") return
+        if(packageName==PLAY_STORE_PACKAGE) {
+            enforceGoogleContainment(context)
+            return
+        }
         val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
         applyUninstallProtection(dpm,admin,packageName,packageName !in cachedPolicy()?.packagesToUninstall.orEmpty())
-        if (PolicyAccessDecision.from(cachedPolicy()).allows(packageName)) return
+        if (PolicyAccessDecision.from(cachedPolicy()).allows(packageName)) {
+            // Play installs and re-approvals can retain old hidden/suspended state.
+            // Reconcile both states while preserving app-group suspension.
+            AppGroups.enforce(context, cachedPolicy())
+            return
+        }
         ManagementEventProducer.offer(
             ManagementEventCandidate(
                 type = ManagementEventCandidate.Type.UNAUTHORIZED_PACKAGE_OBSERVED,

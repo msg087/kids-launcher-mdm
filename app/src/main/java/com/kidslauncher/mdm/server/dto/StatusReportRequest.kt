@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
  * the local lock decision, only the admin site's visibility into it. */
 @Serializable
 data class StatusReportRequest(
+    val googlePlayCompatibility: Boolean? = null,
+    val googlePlayContainment: Boolean? = null,
     val networkUsage: NetworkUsage? = null,
     val mediaVolume: Int? = null,
     val mediaOutput: String? = null,

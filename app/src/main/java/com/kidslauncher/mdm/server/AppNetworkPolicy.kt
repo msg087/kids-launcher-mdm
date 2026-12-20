@@ -204,7 +204,7 @@ internal object AppNetworkPolicy {
             val now = SystemClock.elapsedRealtime()
             expireNetworkWindows(deadlines, now)
             saveDeadlines(context)
-            val eligible = if (rules.isEmpty()) emptySet() else controllablePackages(context).toSet() -
+            val eligible = if (rules.isEmpty()) emptySet() else (controllablePackages(context) + protectedServicePackages(context)).toSet() -
                 bootExemptPackages(context) - setOf(context.packageName,SETTINGS_PACKAGE)
             val denied = sortedSetOf<String>()
             val skipped = mutableListOf<String>()

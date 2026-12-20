@@ -63,3 +63,19 @@ internal val PARENT_ONLY_PACKAGES = setOf(
 internal fun hideUnapprovedPackage(packageName: String): Boolean = packageName != "com.android.vending"
 internal fun suspendForChildAccess(packageName:String, approved:Boolean, compatibility:Boolean, groupBlocked:Boolean):Boolean =
     groupBlocked || (!approved && !(packageName=="com.android.vending" && compatibility))
+internal fun googleContainmentVerified(configuration:Boolean,securityFlags:Boolean,reservedForeground:Boolean,managedLocked:Boolean):Boolean =
+    configuration && securityFlags && !reservedForeground && managedLocked
+internal fun uninstallProtectionRequired(wideRecovery:Boolean,pendingRemoval:Boolean):Boolean = !wideRecovery && !pendingRemoval
+
+/** Visibility recovery must precede PackageManager suspension queries on hidden apps. */
+internal fun restorePackageVisibility(shouldBeHidden: Boolean, isHidden: () -> Boolean, unhide: () -> Unit) {
+    if (!shouldBeHidden && isHidden()) unhide()
+}
+
+internal fun packageStatesMatch(desiredHidden: Boolean, desiredSuspended: Boolean, hidden: Boolean?, suspended: Boolean?): Boolean =
+    hidden == desiredHidden && suspended == desiredSuspended
+
+internal fun playBackgroundAllowed(compatibility: Boolean, containment: Boolean, exiting: Boolean = false): Boolean =
+    compatibility && containment && !exiting
+
+internal fun preservePlayInstallation(installer: String?): Boolean = installer == "com.android.vending"

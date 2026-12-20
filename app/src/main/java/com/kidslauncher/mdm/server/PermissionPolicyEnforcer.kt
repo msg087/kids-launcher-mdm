@@ -16,6 +16,10 @@ import kotlinx.serialization.decodeFromString
 
 private const val LOG_TAG = "PermissionPolicy"
 private const val MANAGED_GRANTS_KEY = "permission_policy_managed_grants_json"
+internal fun permissionOutcomeBlocksCompliance(outcome:String):Boolean =
+    outcome !in setOf("applied","unchanged","not_applicable","unmanaged","restored")
+internal fun broadPermissionApplies(packageName:String,explicit:Boolean):Boolean =
+    explicit || packageName !in PARENT_ONLY_PACKAGES
 
 /**
  * Device Owner runtime-permission enforcement.
@@ -152,6 +156,19 @@ internal object PermissionPolicyEnforcer {
         val rules = mutableMapOf<String, String>()
         for (packageName in targets) {
             val requested = requestedPermissions(context, packageName)
+            if(!broadPermissionApplies(packageName,false)) {
+                for(permission in (requested.filter { isDangerous(context,it) } + policy.apps[packageName]?.keys.orEmpty()).toSet()) {
+                    val explicit=policy.apps[packageName]?.get(permission)
+                    if(explicit!=null) addRule(rules,packageName,permission,explicit,results)
+                    else if(policy.denyUnlisted || permission in policy.defaults) {
+                        val state=if(policy.denyUnlisted) "denied" else policy.defaults.getValue(permission)
+                        val granted=context.packageManager.checkPermission(permission,packageName)==PackageManager.PERMISSION_GRANTED
+                        results+=PermissionResult(packageName,permission,state,"not_applicable",
+                            "Broad permission default intentionally excludes protected dependency; managed=false granted=$granted. Explicit app rules remain enforceable where supported.")
+                    }
+                }
+                continue
+            }
             if (policy.denyUnlisted) {
                 for (permission in requested.filter { isDangerous(context, it) }) {
                     val allowed = policy.apps[packageName]?.get(permission) == "granted"
@@ -254,7 +271,7 @@ internal object PermissionPolicyEnforcer {
         try {
             val ok = dpm.setPermissionGrantState(admin, packageName, permission, DevicePolicyManager.PERMISSION_GRANT_STATE_DEFAULT)
             val actual = dpm.getPermissionGrantState(admin, packageName, permission)
-            val restored = ok && actual == DevicePolicyManager.PERMISSION_GRANT_STATE_DEFAULT
+            val restored = actual == DevicePolicyManager.PERMISSION_GRANT_STATE_DEFAULT
             results += PermissionResult(packageName, permission, "default", if (restored) "restored" else "refused", "$detail grant_state=$actual")
             return restored
         } catch (_: PackageManager.NameNotFoundException) {
@@ -272,7 +289,7 @@ internal object PermissionPolicyEnforcer {
         controllablePackages(context).filter { it != context.packageName && it !in bootExemptPackages(context) }.toSet()
 
     private fun requestedPermissions(context: Context, packageName: String): Set<String> = try {
-        context.packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
+        context.packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of((PackageManager.GET_PERMISSIONS or PackageManager.MATCH_UNINSTALLED_PACKAGES).toLong()))
             .requestedPermissions?.toSet().orEmpty()
     } catch (_: Exception) { emptySet() }
 

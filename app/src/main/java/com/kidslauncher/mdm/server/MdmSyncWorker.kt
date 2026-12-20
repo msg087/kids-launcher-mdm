@@ -171,13 +171,14 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
     val desiredLockTaskPackages = AppEnforcer.lastDesiredLockTaskPackages()
     val observedLockTaskMode = AppEnforcer.observedLockTaskMode(context)
     val controlFailures = permissionResults
-        .filter { it.outcome !in setOf("applied", "unchanged", "not_applicable") }
-        .map { com.kidslauncher.mdm.server.dto.ControlFailure("${it.packageName}:${it.permission}", it.detail) }
+        .filter { permissionOutcomeBlocksCompliance(it.outcome) }
+        .map { com.kidslauncher.mdm.server.dto.ControlFailure("${it.packageName}:${it.permission}",
+            "requested=${it.state} outcome=${it.outcome} ${it.detail}".take(500)) }
         .toMutableList()
     enforcementControls
         .filter { it.outcome !in setOf("applied", "unchanged", "not_applicable") }
         .forEach { controlFailures += com.kidslauncher.mdm.server.dto.ControlFailure(
-            it.control, it.detail ?: "desired=${it.desired}, observed=${it.observed ?: "unavailable"}",
+            it.control, "desired=${it.desired}, observed=${it.observed ?: "unavailable"} ${it.detail.orEmpty()}".take(500),
         ) }
     val kioskConverged = if (desiredLockTaskPackages.isEmpty()) {
         observedLockTaskMode == "none"
@@ -203,6 +204,8 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
         val volume = MediaVolume.evaluate(context)
         val response = api.sendStatus(
             StatusReportRequest(
+                googlePlayCompatibility = policy?.googlePlayCompatibility,
+                googlePlayContainment = AppEnforcer.verifiedGoogleContainment(context,policy),
                 networkUsage = try { NetworkMeter.snapshot(context) } catch (e: RuntimeException) {
                     Log.w(LOG_TAG, "Network usage report unavailable", e)
                     null
@@ -566,6 +569,12 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
     AppInstaller.reconcileOwnedOperations(context)
     val state = TrackedAppUpdateState.load()
     for (update in if (launcherOnly) launcherUpdates else otherUpdates + launcherUpdates) {
+        if (!update.isLauncher && update.packageName?.let { pkg ->
+            vpsReplacementBlocked(context.packageManager, pkg)
+        } == true) {
+            Log.i(LOG_TAG, "Withholding VPS replacement of ${update.packageName}: Play-managed or source unreadable")
+            continue
+        }
         val releaseId = update.releaseId
         if (releaseId.isNullOrBlank()) {
             Log.w(LOG_TAG, "Skipping ${update.name}: legacy update has no immutable release_id")
@@ -978,6 +987,7 @@ private fun collectInstalledApps(context: Context): List<InstalledApp> {
     val protected = protectedServicePackages(context)
     val dpm = context.getSystemService(DevicePolicyManager::class.java)
     val admin = ComponentName(context,MdmDeviceAdminReceiver::class.java)
+    val groupStates = AppGroups.evaluate(context, cachedPolicy()).states
     return (controllablePackages(context) + protected).distinct()
         .filter { it != context.packageName }
         .mapNotNull { packageName ->
@@ -989,6 +999,14 @@ private fun collectInstalledApps(context: Context): List<InstalledApp> {
                 val pkg = pm.getPackageInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.GET_PERMISSIONS)
                 val info = pkg.applicationInfo ?: return@mapNotNull null
                 InstalledApp(
+                    installerPackage = runCatching { pm.getInstallSourceInfo(packageName).installingPackageName }.getOrNull(),
+                    versionName = pkg.versionName,
+                    versionCode = pkg.longVersionCode,
+                    observedEnabled = info.enabled,
+                    accessRestriction = groupStates.firstOrNull {
+                        packageName in it.group.packages && it.blockReason != null
+                    }?.let { "app_group:${it.blockReason}" }
+                        ?: LauncherPreferences.mdm().lockReason().takeIf { it != LockReason.NONE }?.let { "schedule_or_parent_lock:$it" },
                     packageName = packageName,
                     label = pm.getApplicationLabel(info).toString(),
                     preinstalled = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,

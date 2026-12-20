@@ -92,3 +92,4 @@ lint/tmp/
 gs-graphify-out
 
 .gographify-cache
+/.opencode/node_modules/

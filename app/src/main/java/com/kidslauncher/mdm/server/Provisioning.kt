@@ -397,7 +397,7 @@ internal fun recordMandatorySetupResult(context: Context, results: List<Permissi
         return
     }
     val permissionFailure = results.firstOrNull {
-        it.outcome !in setOf("applied", "unchanged", "not_applicable")
+        permissionOutcomeBlocksCompliance(it.outcome)
     }
     val controlFailure = AppEnforcer.mandatorySetupFailure(context, cachedPolicy())
     val updated = if (permissionFailure == null && controlFailure == null) {

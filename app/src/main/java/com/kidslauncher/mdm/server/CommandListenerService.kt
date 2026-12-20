@@ -165,6 +165,14 @@ class CommandListenerService : Service() {
         mediaVolumeMonitor.start()
         lockedMode = !launcherPreferencesReady
         AppNetworkPolicy.restore(applicationContext)
+        if (launcherPreferencesReady) Thread {
+            try {
+                AppGroups.enforce(applicationContext, cachedPolicy())
+                AppEnforcer.enforceGoogleContainment(applicationContext)
+            } catch (e: Exception) {
+                Log.e(LOG_TAG, "Startup package reconciliation pending", e)
+            }
+        }.start()
         try {
             (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
                 .registerDefaultNetworkCallback(networkCallback)
@@ -369,6 +377,10 @@ class CommandListenerService : Service() {
         scope.launch {
             // No Home, network, download, or API call is involved here.
             reevaluateLockReasonFromCache(applicationContext)
+            if(ParentGoogleSetup.needsRecovery(applicationContext)) {
+                runCatching { ParentGoogleSetup.close(applicationContext) }
+            }
+            AppEnforcer.enforceGoogleContainment(applicationContext)
             val now = Calendar.getInstance()
             val lockTransition = KidModeEnforcer.nextTransitionAt(cachedPolicy(), now)
             val groupTransition = AppGroups.tick(applicationContext)

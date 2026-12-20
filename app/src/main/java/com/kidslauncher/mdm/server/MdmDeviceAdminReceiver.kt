@@ -18,6 +18,32 @@ private const val LOG_TAG = "MdmDeviceAdminReceiver"
  * flow isn't available at all.
  */
 class MdmDeviceAdminReceiver : DeviceAdminReceiver() {
+    override fun onLockTaskModeEntering(context: Context, intent: Intent, pkg: String) {
+        super.onLockTaskModeEntering(context, intent, pkg)
+        if (!com.kidslauncher.mdm.launcherPreferencesReady) return
+        val pending = goAsync()
+        Thread {
+            try {
+                // Includes return from parent maintenance: restore approved package access,
+                // then allow Play background services only under verified child containment.
+                AppGroups.enforce(context.applicationContext, cachedPolicy())
+                AppEnforcer.enforceGoogleContainment(context.applicationContext)
+            } catch (e: Exception) {
+                Log.e(LOG_TAG, "Package reconciliation after kiosk entry failed", e)
+            } finally {
+                pending.finish()
+            }
+        }.start()
+    }
+    override fun onLockTaskModeExiting(context:Context,intent:Intent) {
+        super.onLockTaskModeExiting(context,intent)
+        if(!com.kidslauncher.mdm.launcherPreferencesReady) return
+        val pending=goAsync()
+        Thread {
+            try { AppEnforcer.enforceGoogleContainment(context.applicationContext,force=true) }
+            finally { pending.finish() }
+        }.start()
+    }
     override fun onEnabled(context: Context, intent: Intent) {
         super.onEnabled(context, intent)
         Log.i(LOG_TAG, "Device admin enabled")

@@ -27,6 +27,21 @@ const val APP_UNINSTALL_PACKAGE_NAME_EXTRA = "package_name"
 internal const val PRODUCTION_LAUNCHER_SIGNER_SHA256 =
     "7212a57fc358f304fe775f3b227737355afb3f8a08969685e9fb571e6cbb5d8e"
 
+/** An unreadable existing install source is not permission to overwrite that installation. */
+internal fun vpsReplacementBlocked(pm: PackageManager, packageName: String): Boolean {
+    val info = try {
+        pm.getApplicationInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+    } catch (_: PackageManager.NameNotFoundException) {
+        return false
+    } catch (_: Exception) {
+        return true
+    }
+    if (info.flags and ApplicationInfo.FLAG_INSTALLED == 0) return false
+    return runCatching {
+        preservePlayInstallation(pm.getInstallSourceInfo(packageName).installingPackageName)
+    }.getOrDefault(true)
+}
+
 /**
  * Silently installs a downloaded APK for any tracked app - a third-party app (e.g. Tailscale) or
  * the launcher's own self-update, both go through this exact same function now - via Device
@@ -146,6 +161,10 @@ object AppInstaller {
             apkFiles.forEach(File::delete)
             return InstallStartResult.Ineligible(verificationFailure)
         }
+        if (!isLauncher && vpsReplacementBlocked(context.packageManager, release.packageName)) {
+            apkFiles.forEach(File::delete)
+            return InstallStartResult.Ineligible("Google Play manages this installed package; VPS replacement withheld")
+        }
         val packageInstaller = context.packageManager.packageInstaller
         val params =
             PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
@@ -209,6 +228,14 @@ object AppInstaller {
                     }
                 }
 
+                if (!isLauncher && vpsReplacementBlocked(context.packageManager, release.packageName)) {
+                    TrackedAppUpdateState.updateOperation(context, installKey, operation.attemptId) {
+                        it.copy(state = InstallOperationState.FAILED, failureReason = "Google Play owns installed package")
+                    }
+                    runCatching { packageInstaller.abandonSession(createdSessionId) }
+                    apkFiles.forEach(File::delete)
+                    return InstallStartResult.Ineligible("Google Play owns installed package; VPS replacement withheld")
+                }
                 // Explicit component, not an implicit action + setPackage() - AppInstallReceiver's
                 // manifest entry declares no <intent-filter> (it's app-internal only, never meant
                 // to be triggered by anything outside this PendingIntent), and Android has nothing
