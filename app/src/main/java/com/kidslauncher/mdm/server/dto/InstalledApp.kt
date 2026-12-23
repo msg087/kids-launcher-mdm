@@ -25,5 +25,7 @@ data class InstalledApp(
     val versionName: String? = null,
     val versionCode: Long? = null,
     val observedEnabled: Boolean? = null,
+    val foregroundSeconds: Long? = null,
+    val usageDay: String? = null,
     val accessRestriction: String? = null,
 )

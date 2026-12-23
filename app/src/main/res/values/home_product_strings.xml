@@ -1,6 +1,12 @@
 <resources>
     <string name="home_product_theme">Theme</string>
     <string name="home_dock_style">Style</string>
+    <string name="home_recents">Recents</string>
+    <string name="recent_hint">Tap to open or swipe up to close</string>
+    <string name="recent_empty">Apps you open from Home will appear here.</string>
+    <string name="recent_close">Close</string>
+    <string name="recent_close_named">Close %1$s</string>
+    <string name="recent_failed">Couldn’t close this app. Try again from Home.</string>
     <string name="home_product_layout">Layout</string>
     <string name="home_product_accent">Accent color</string>
     <string name="home_product_icon_size">Icon size</string>

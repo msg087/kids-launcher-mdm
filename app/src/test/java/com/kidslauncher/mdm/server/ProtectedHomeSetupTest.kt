@@ -6,6 +6,24 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ProtectedHomeSetupTest {
+    @Test fun taskCloseCannotRegrantAppsAfterPolicyOrMaintenanceChanges() {
+        val home = "com.kidslauncher.mdm"
+        val original = setOf(home, "game", "reader")
+        val active = PolicyAccessDecision(false, false, setOf("game", "reader"))
+        assertEquals(true, restoreAfterTaskClose(original, active, home))
+        for (changed in listOf(
+            active.copy(allowedPackages = setOf("reader")),
+            active.copy(allowedPackages = setOf("game")),
+            active.copy(protectedSetup = true),
+            active.copy(unrestricted = true),
+            active.copy(parentMaintenance = true),
+        )) assertEquals(false, restoreAfterTaskClose(original, changed, home))
+        for (pkg in PARENT_ONLY_PACKAGES) {
+            assertEquals(false, restoreAfterTaskClose(original + pkg,
+                active.copy(allowedPackages = active.allowedPackages + pkg), home))
+        }
+    }
+
     @Test fun restrictedLenovoRecentsIsNotOfferedAndOtherKioskFeaturesArePreserved() {
         val managedApps = setOf("com.kidslauncher.mdm", "com.kidsmdm.browser")
         assertEquals(119, AppEnforcer.featuresForRecentsProvider(127, "com.zui.launcher", managedApps))

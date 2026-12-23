@@ -53,7 +53,7 @@ private const val BROWSER_PACKAGE_NAME = "com.kidsmdm.browser"
  * launcher (home-screen) icon - see the function's own doc comment for why this replaced an
  * earlier hand-maintained package-name allowlist.
  */
-internal fun controllablePackages(context: Context): List<String> {
+private fun controllableInventory(context: Context): List<ApplicationInfo> {
     val pm = context.packageManager
     // MATCH_UNINSTALLED_PACKAGES is required here, or this list silently drops any package this
     // same enforcer has already hidden via setApplicationHidden - PackageManager excludes hidden
@@ -84,10 +84,24 @@ internal fun controllablePackages(context: Context): List<String> {
             (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
                 info.packageName in launchablePackages
         }
-        .map { it.packageName }
-        .filter { it !in bootExempt && it !in serviceDependencies }
-        .distinct()
+        .filter { it.packageName !in bootExempt && it.packageName !in serviceDependencies }
+        .distinctBy { it.packageName }
 }
+
+// Inventory includes factory apps declined during Android setup. Hidden installed apps
+// retain FLAG_INSTALLED and must remain eligible for enforcement and unhide recovery.
+internal fun controllablePackages(context: Context, includeUninstalled: Boolean = false): List<String> =
+    controllableInventory(context).filter { includeUninstalled || installedForCurrentUser(it.flags) }
+        .map { it.packageName }
+
+internal fun installedForCurrentUser(flags: Int) = flags and ApplicationInfo.FLAG_INSTALLED != 0
+
+private const val GOOGLE_POLICY_HOLDER = "com.google.android.apps.work.clouddpc"
+
+internal fun containedSystemException(pkg: String, blocked: Boolean, system: Boolean,
+                                     roleHolder: String?, verified: Boolean, permitted: Boolean): Boolean =
+    blocked && verified && !permitted &&
+        ((pkg == SETTINGS_PACKAGE && system) || (pkg == GOOGLE_POLICY_HOLDER && pkg == roleHolder))
 
 /** Exempt only enabled service providers, never every system application. */
 internal fun protectedServicePackages(context: Context): Set<String> {
@@ -209,6 +223,10 @@ object AppEnforcer {
     @Synchronized
     private fun recordControl(result: EnforcementControlResult) {
         if (controlResults.size < MAX_CONTROL_RESULTS) controlResults.addLast(result)
+        else if (result.outcome !in setOf("applied", "unchanged", "not_applicable")) {
+            val replace = controlResults.indexOfLast { it.outcome in setOf("applied", "unchanged", "not_applicable") }
+            if (replace >= 0) controlResults[replace] = result
+        }
         if (result.outcome in setOf("failed", "refused", "unsupported", "applied", "unchanged")) {
             ManagementEventProducer.offer(
                 ManagementEventCandidate(
@@ -335,6 +353,7 @@ object AppEnforcer {
         }
     }
 
+    @Synchronized
     private fun kioskConfigurationFailure(context: Context, policy: PolicyResponse): String? {
         val dpm = context.getSystemService(DevicePolicyManager::class.java)
         return try {
@@ -511,8 +530,20 @@ object AppEnforcer {
         val ownPackage = context.packageName
         val pm = context.packageManager
 
-        for (packageName in controllablePackages(context)) {
+        for (info in controllableInventory(context)) {
+            val packageName = info.packageName
             if (packageName == ownPackage) continue
+            if (!installedForCurrentUser(info.flags) && packageName != PLAY_STORE_PACKAGE) {
+                if (access.allows(packageName) && !access.unrestricted && !access.parentMaintenance) {
+                    // Approved factory app did not materialize after enableSystemApp.
+                    recordControl(EnforcementControlResult("package_access:$packageName",
+                        "installed=true", "refused", "installed=false"))
+                }
+                recoverPackageAlerts(packageName, "Not installed for this user",
+                    includeAccess = !access.allows(packageName) || access.unrestricted || access.parentMaintenance,
+                    includeUninstall = true)
+                continue
+            }
             // Play background availability is independent of child app approval and groups.
             // Dedicated reconciliation below owns its unhide/unsuspend/readback.
             if (packageName == PLAY_STORE_PACKAGE &&
@@ -530,9 +561,14 @@ object AppEnforcer {
             val shouldBeHidden = notAllowed && hideUnapprovedPackage(packageName)
             // The default dialer is group-blockable like any other app, at the parent's request
             // (v0.54.1) - see this repo's CLAUDE.md on what that means for calls.
-            val shouldBeSuspended = suspendForChildAccess(packageName,!notAllowed,
-                effectivePolicy?.googlePlayCompatibility==true && verifiedGoogleContainment(context,effectivePolicy),
-                packageName in groupBlocked)
+            // Play has its own branch above. Other packages never use its compatibility exception.
+            val shouldBeSuspended = suspendForChildAccess(packageName, !notAllowed, false, packageName in groupBlocked)
+            val contained = (packageName == SETTINGS_PACKAGE || packageName == GOOGLE_POLICY_HOLDER) &&
+                containedSystemException(packageName, notAllowed, info.flags and ApplicationInfo.FLAG_SYSTEM != 0,
+                    runCatching { dpm.devicePolicyManagementRoleHolderPackage }.getOrNull(),
+                    verifiedGoogleContainment(context, effectivePolicy),
+                    runCatching { dpm.isLockTaskPermitted(packageName) }.getOrDefault(true))
+            var writeFailed = false
             // Hidden packages can be invisible to isPackageSuspended. Restore visibility
             // first; a failed suspension query must never skip mandatory unhide recovery.
             if (!shouldBeHidden) {
@@ -560,7 +596,7 @@ object AppEnforcer {
                     val observed = try { pm.isPackageSuspended(packageName) } catch (_: Exception) { null }
                     if (!notSuspended.isNullOrEmpty() || observed != shouldBeSuspended) {
                         Log.w(LOG_TAG, "Platform refused to ${if (shouldBeSuspended) "suspend" else "unsuspend"} $packageName (setPackagesSuspended)")
-                        recordControl(EnforcementControlResult(
+                        if (!contained) recordControl(EnforcementControlResult(
                             control = "package_suspension", desired = "$packageName=$shouldBeSuspended",
                             outcome = "refused", observed = observed?.toString(),
                             detail = "failed_packages=${notSuspended?.joinToString()}",
@@ -572,6 +608,7 @@ object AppEnforcer {
                         ))
                     }
                 } catch (e: Exception) {
+                    writeFailed = true
                     Log.w(LOG_TAG, "Failed to ${if (shouldBeSuspended) "suspend" else "unsuspend"} $packageName", e)
                     recordControl(EnforcementControlResult(
                         "package_suspension", "$packageName=$shouldBeSuspended", "failed",
@@ -585,7 +622,7 @@ object AppEnforcer {
                     val observed = dpm.isApplicationHidden(admin, packageName)
                     if (!hiddenOk || observed != shouldBeHidden) {
                         Log.w(LOG_TAG, "Platform refused to ${if (shouldBeHidden) "hide" else "unhide"} $packageName (setApplicationHidden)")
-                        recordControl(EnforcementControlResult(
+                        if (!contained) recordControl(EnforcementControlResult(
                             control = "package_hidden", desired = "$packageName=$shouldBeHidden",
                             outcome = "refused", observed = observed.toString(),
                         ))
@@ -596,6 +633,7 @@ object AppEnforcer {
                         ))
                     }
                 } catch (e: Exception) {
+                    writeFailed = true
                     Log.w(LOG_TAG, "Failed to ${if (shouldBeHidden) "hide" else "unhide"} $packageName", e)
                     recordControl(EnforcementControlResult(
                         "package_hidden", "$packageName=$shouldBeHidden", "failed",
@@ -605,6 +643,13 @@ object AppEnforcer {
             }
             val hidden = runCatching { dpm.isApplicationHidden(admin, packageName) }.getOrNull()
             val suspended = runCatching { pm.isPackageSuspended(packageName) }.getOrNull()
+            if (contained && !writeFailed && hidden != null && suspended != null &&
+                !packageStatesMatch(shouldBeHidden, shouldBeSuspended, hidden, suspended)) {
+                recordControl(EnforcementControlResult("package_access:$packageName", "foreground blocked",
+                    "not_applicable", "hidden=$hidden suspended=$suspended", "Verified kiosk excludes system UI"))
+                recoverPackageAlerts(packageName, "Foreground blocked by verified kiosk")
+                continue
+            }
             for ((control, desiredState, actualState) in listOf(
                 Triple("package_hidden", shouldBeHidden, hidden),
                 Triple("package_suspension", shouldBeSuspended, suspended),
@@ -633,6 +678,19 @@ object AppEnforcer {
             ))
         }
         enforceGoogleContainment(context)
+    }
+
+    // Close old per-control episodes, not just the composite row. The journal emits a
+    // recovery only for a previously recorded failure in this enrollment.
+    private fun recoverPackageAlerts(pkg: String, reason: String, includeAccess: Boolean = true,
+                                     includeUninstall: Boolean = false) {
+        val controls = mutableListOf("package_suspension", "package_hidden")
+        if (includeAccess) controls += "package_access:$pkg"
+        if (includeUninstall) controls += "uninstall_block"
+        for (control in controls) ManagementEventProducer.offer(ManagementEventCandidate(
+            type = ManagementEventCandidate.Type.POLICY_APPLY_RECOVERED,
+            control = control, packageName = pkg, reason = reason, observed = reason,
+        ))
     }
 
     /**
@@ -665,6 +723,7 @@ object AppEnforcer {
      * the schedule, the parent's admin-site "Unlock now", or the offline override PIN on the lock
      * screen itself (which nulls [effectivePolicy], so this never pins while an override is active).
      */
+    @Synchronized
     private fun applyKioskState(
         context: Context,
         dpm: DevicePolicyManager,
@@ -772,6 +831,66 @@ object AppEnforcer {
     internal fun featuresForRecentsProvider(features: Int, provider: String?, packages: Set<String>): Int =
         if (provider != null && provider !in packages) features and DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW.inv()
         else features
+
+    internal fun needsLocalRecents(context: Context): Boolean = runCatching {
+        val overview = DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW
+        val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
+        val policy = cachedPolicy() ?: return false
+        policy.kioskDesired && (policy.lockTaskFeatures.toInt() and overview) != 0 &&
+            LauncherPreferences.mdm().lockReason() == LockReason.NONE &&
+            !ParentGoogleSetup.isActive() && !ParentGoogleSetup.needsRecovery(context) &&
+            !OfflineOverride.isActive() && !LauncherPreferences.mdm().restrictionsPaused() &&
+            observedLockTaskMode(context) == "locked" && dpm.getLockTaskFeatures(admin) and overview == 0
+    }.getOrDefault(false)
+
+    /**
+     * Android finishes locked tasks when their package leaves the lock-task list. Never
+     * unpin Home, change features, or grant the stock launcher. Serialize with policy writes
+     * and verification so a sync cannot mistake the temporary subset for missing containment.
+     */
+    internal fun closeChildTask(context: Context, pkg: String): Boolean {
+        if (!needsLocalRecents(context) || !canLaunchChildApp(context, pkg) || pkg == context.packageName ||
+            pkg in PARENT_ONLY_PACKAGES || pkg in protectedServicePackages(context) ||
+            pkg == defaultDialerPackage(context) || pkg in homeProviderPackages(context.packageManager)
+        ) return false
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
+        val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
+        fun activePolicy() = cachedPolicy()?.takeIf {
+            LauncherPreferences.mdm().lockReason() == LockReason.NONE &&
+                !ParentGoogleSetup.needsRecovery(context) && !ParentGoogleSetup.isActive() &&
+                !OfflineOverride.isActive() && !LauncherPreferences.mdm().restrictionsPaused() &&
+                PolicyAccessDecision.from(it).requiresManagedHome(it.kioskDesired) &&
+                observedLockTaskMode(context) == "locked"
+        }
+        return synchronized(this) {
+            val policy = activePolicy() ?: return false
+            if (!verifiedGoogleContainment(context, policy)) return false
+            val packages = dpm.getLockTaskPackages(admin).toSet()
+            if (pkg !in packages || context.packageName !in packages ||
+                packages != PolicyAccessDecision.from(policy).allowedPackages + context.packageName
+            ) return false
+            val remaining = packages - pkg
+            try {
+                dpm.setLockTaskPackages(admin, remaining.toTypedArray())
+                check(dpm.getLockTaskPackages(admin).toSet() == remaining)
+            } finally {
+                // Never replay an old allowlist over a schedule change or recovery.
+                for (attempt in 1..2) {
+                    val current = activePolicy() ?: break
+                    if (dpm.getLockTaskPackages(admin).toSet() != remaining ||
+                        !restoreAfterTaskClose(packages, PolicyAccessDecision.from(current), context.packageName)
+                    ) break
+                    try {
+                        dpm.setLockTaskPackages(admin, packages.toTypedArray())
+                    } catch (failure: RuntimeException) {
+                        Log.w(LOG_TAG, "Could not restore task list on attempt $attempt", failure)
+                    }
+                }
+            }
+            verifiedGoogleContainment(context, activePolicy())
+        }
+    }
 
     private fun defaultDialerPackage(context: Context): String? = try {
         (context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager).defaultDialerPackage

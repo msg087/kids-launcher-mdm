@@ -4,12 +4,50 @@ import com.kidslauncher.mdm.server.ForegroundEvent.Kind.PAUSED
 import com.kidslauncher.mdm.server.ForegroundEvent.Kind.RESUMED
 import com.kidslauncher.mdm.server.ForegroundEvent.Kind.SCREEN_OFF
 import com.kidslauncher.mdm.server.dto.AppGroupPolicy
+import com.kidslauncher.mdm.server.dto.TimePass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.util.Calendar
 
 class AppGroupRulesTest {
+    @Test
+    fun `individual passes expire offline and a goal skip cannot bypass group hours or limits`() {
+        val now = at(10, 0)
+        val end = now.timeInMillis + 900_000L
+        val apps = listOf("puzzle", "racing", "drawing")
+        val games = group(limit = 30).copy(packages = apps, learningGroupId = 2, learningGoalMinutes = 15,
+            timePasses = mapOf("puzzle" to TimePass("allow", end), "drawing" to TimePass("goal", end)))
+        fun blocked(g: AppGroupPolicy, minutes: Long) =
+            AppGroups.groupStates(listOf(g), mapOf("racing" to minutes * 60_000L), now).single().blocked
+        assertEquals(setOf("racing"), blocked(games, 0))
+        assertEquals(setOf("racing", "drawing"), blocked(games, 30))
+        val skipped = games.copy(timePasses = mapOf("*" to TimePass("goal", end)))
+        assertEquals(emptySet<String>(), blocked(skipped, 0))
+        assertEquals(apps.toSet(), blocked(skipped, 30))
+        assertEquals(apps.toSet(), blocked(skipped.copy(allowedStartMinutes = 720, allowedEndMinutes = 840), 0))
+        now.timeInMillis = end
+        assertEquals(apps.toSet(), blocked(games, 0))
+        assertEquals(apps.toSet(), blocked(skipped, 0))
+    }
+    @Test
+    fun `daily goal combines apps before rounding and never grants extra game time`() {
+        val learning = group().copy(id = 2, packages = listOf("books", "math"))
+        val games = group(limit = 30).copy(learningGroupId = 2, learningGoalMinutes = 20)
+        val now = at(19, 0)
+        fun reason(totals: Map<String, Long>?, target: AppGroupPolicy = games) =
+            AppGroups.groupStates(listOf(target, learning), totals, now).first().blockReason
+        val met = mapOf("books" to 599_000L, "math" to 601_000L)
+        assertEquals(GroupBlockReason.LEARNING_GOAL, reason(met + ("math" to 600_999L)))
+        assertNull(reason(met))
+        assertEquals(GroupBlockReason.TIME_UP, reason(met + ("tv.example" to 1_800_000L)))
+        assertEquals(GroupBlockReason.OUTSIDE_HOURS, reason(met, games.copy(allowedStartMinutes = 600, allowedEndMinutes = 900)))
+        assertEquals(GroupBlockReason.TRACKING_UNAVAILABLE, reason(null))
+        assertNull(reason(null, games.copy(overrideMode = "allow")))
+        assertEquals(GroupBlockReason.PAUSED, reason(met, games.copy(overrideMode = "pause")))
+        assertEquals(at(0, 0).apply { add(Calendar.DAY_OF_MONTH, 1) }.timeInMillis,
+            AppGroupRules.nextTransitionAt(games, now, 0, 20))
+    }
 
     private fun at(hour: Int, minute: Int): Calendar = Calendar.getInstance().apply {
         set(Calendar.HOUR_OF_DAY, hour)

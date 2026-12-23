@@ -73,6 +73,13 @@ object BlockedEventLog {
 
     /** The sole persistence path for 05 enforcement/observation candidates. */
     internal fun recordManagementCandidate(context: Context, candidate: ManagementEventCandidate) {
+        // Most reconciliations are already healthy. Avoid resolving labels and decoding
+        // the whole journal once per package for recoveries that have no open episode.
+        if (candidate.type == ManagementEventCandidate.Type.POLICY_APPLY_RECOVERED) {
+            val (origin, generation) = currentSetupAuthority(context) ?: return
+            val key = "control_failure:$origin:$generation:${candidate.control}:${candidate.packageName}"
+            if (!PreferenceManager.getDefaultSharedPreferences(context).getBoolean(key, false)) return
+        }
         val (eventType, priority) = when (candidate.type) {
             ManagementEventCandidate.Type.UNAUTHORIZED_PACKAGE_OBSERVED ->
                 "unauthorized_package_observed" to "urgent"

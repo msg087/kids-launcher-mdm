@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="discover_product_title">App store</string>
-    <string name="discover_product_intro">Choose an app, then install it or ask your parent.</string>
+    <string name="discover_product_intro">Choose an app to install or open.</string>
     <string name="discover_product_catalog">My apps</string>
     <string name="discover_product_play">Explore</string>
     <string name="discover_product_history">Requests</string>

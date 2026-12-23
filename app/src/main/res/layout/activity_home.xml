@@ -57,6 +57,12 @@
                     android:drawableTop="@drawable/home_product_icon_apps"
                     android:text="@string/list_title_view" />
                 <Button
+                    android:id="@+id/home_recents"
+                    style="@style/HomeDockButton"
+                    android:drawableTop="@drawable/home_icon_recents"
+                    android:text="@string/home_recents"
+                    android:visibility="gone" />
+                <Button
                     android:id="@+id/home_find_apps"
                     style="@style/HomeDockButton"
                     android:drawableTop="@drawable/home_product_icon_find"

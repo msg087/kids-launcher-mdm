@@ -54,6 +54,10 @@ internal data class PolicyAccessDecision(
 }
 
 internal const val POLICY_ACCESS_ALLOWLIST = "allowlist"
+internal fun restoreAfterTaskClose(previous: Set<String>, current: PolicyAccessDecision, home: String): Boolean =
+    !current.protectedSetup && !current.unrestricted && !current.parentMaintenance &&
+        previous == current.allowedPackages + home && previous.none { it in PARENT_ONLY_PACKAGES }
+
 internal const val POLICY_ACCESS_UNRESTRICTED = "unrestricted"
 internal val PARENT_ONLY_PACKAGES = setOf(
     SETTINGS_PACKAGE, "com.android.vending", "com.google.android.gms", "com.google.android.gsf",

@@ -1,0 +1,30 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="164dp"
+    android:layout_height="wrap_content"
+    android:layout_marginHorizontal="6dp"
+    android:orientation="vertical"
+    android:background="@drawable/recent_background"
+    android:padding="6dp">
+    <TextView
+        android:id="@+id/recent_open"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="132dp"
+        android:padding="10dp"
+        android:gravity="center"
+        android:drawablePadding="12dp"
+        android:maxLines="2"
+        android:ellipsize="end"
+        android:focusable="true"
+        android:background="?android:attr/selectableItemBackground"
+        android:textSize="16sp"
+        android:fontFamily="sans-serif-medium" />
+    <Button
+        android:id="@+id/recent_close"
+        style="@android:style/Widget.Material.Button.Borderless"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="48dp"
+        android:textAllCaps="false"
+        android:text="@string/recent_close" />
+</LinearLayout>

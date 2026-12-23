@@ -258,13 +258,13 @@ internal object PermissionPolicyEnforcer {
             // Hidden applications are deliberately absent from ordinary PackageManager queries.
             // They still exist and can still carry a DPM grant that must be restored when a rule
             // is removed; only a MATCH_UNINSTALLED lookup failing is evidence of a real uninstall.
-            context.packageManager.getPackageInfo(
-                packageName,
-                PackageManager.PackageInfoFlags.of(PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong()),
-            )
+            val info = context.packageManager.getApplicationInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+            // A factory package absent for this user has nothing to restore right now.
+            // Retain its ledger key so re-enabling it will reconcile any stale grant.
+            if (!installedForCurrentUser(info.flags)) return false
         } catch (_: PackageManager.NameNotFoundException) {
             // Server-driven/package-manager uninstall already removed the grant with its package.
-            results += PermissionResult(packageName, permission, "default", "skipped", "package no longer installed")
+            results += PermissionResult(packageName, permission, "default", "not_applicable", "package no longer installed")
             return true
         }
         if (!isDangerous(context, permission)) return true
@@ -277,7 +277,7 @@ internal object PermissionPolicyEnforcer {
         } catch (_: PackageManager.NameNotFoundException) {
             // The package has gone away (for example, server-driven uninstall). No grant remains
             // for DPM to restore, so dropping its ledger key is correct and stops futile retries.
-            results += PermissionResult(packageName, permission, "default", "skipped", "package no longer installed")
+            results += PermissionResult(packageName, permission, "default", "not_applicable", "package no longer installed")
             return true
         } catch (e: Exception) {
             results += PermissionResult(packageName, permission, "default", "failed", exceptionDetail(e))
@@ -310,9 +310,15 @@ internal object PermissionPolicyEnforcer {
 
     private fun exceptionDetail(e: Exception) = e.message ?: e.javaClass.simpleName
 
-    private fun boundResults(results: List<PermissionResult>): List<PermissionResult> {
+    internal fun boundResults(results: List<PermissionResult>): List<PermissionResult> {
         if (results.size <= MAX_STATUS_RESULTS) return results
-        return results.take(MAX_STATUS_RESULTS - 1) +
-            PermissionResult("*", "*", "default", "truncated", "${results.size - MAX_STATUS_RESULTS + 1} additional permission results omitted")
+        val (failures, successes) = results.partition { permissionOutcomeBlocksCompliance(it.outcome) }
+        val limit = MAX_STATUS_RESULTS - 1
+        val missingFailures = (failures.size - limit).coerceAtLeast(0)
+        return (failures + successes).take(limit) + if (missingFailures > 0) {
+            PermissionResult("*", "*", "default", "truncated", "$missingFailures additional permission failures omitted")
+        } else {
+            PermissionResult("*", "*", "default", "not_applicable", "${results.size - limit} non-failing results omitted")
+        }
     }
 }

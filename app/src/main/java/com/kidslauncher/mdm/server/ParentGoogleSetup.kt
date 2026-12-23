@@ -73,7 +73,7 @@ internal object ParentGoogleSetup {
         val dpm=context.getSystemService(android.app.admin.DevicePolicyManager::class.java)
         val admin=android.content.ComponentName(context,MdmDeviceAdminReceiver::class.java)
         dpm.addUserRestriction(admin,android.os.UserManager.DISALLOW_MODIFY_ACCOUNTS)
-        dpm.setLockTaskPackages(admin,arrayOf(context.packageName))
+        synchronized(AppEnforcer) { dpm.setLockTaskPackages(admin,arrayOf(context.packageName)) }
     }
     fun needsRecovery(context:Context) = !isActive() && BootState.prefs(context).getBoolean(MARKER,false)
 }

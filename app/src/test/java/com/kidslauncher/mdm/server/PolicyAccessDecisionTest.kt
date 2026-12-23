@@ -6,6 +6,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PolicyAccessDecisionTest {
+    @Test fun `factory image alone does not make an app installed for this user`() {
+        val factory = android.content.pm.ApplicationInfo.FLAG_SYSTEM
+        val installed = android.content.pm.ApplicationInfo.FLAG_INSTALLED
+        assertFalse(installedForCurrentUser(factory))
+        assertTrue(installedForCurrentUser(factory or installed))
+        assertTrue(installedForCurrentUser(installed))
+    }
+
+    @Test fun `only verified kiosk can cover protected UI refusals`() {
+        val holder = "com.google.android.apps.work.clouddpc"
+        assertTrue(containedSystemException(SETTINGS_PACKAGE, true, true, null, true, false))
+        assertTrue(containedSystemException(holder, true, false, holder, true, false))
+        assertFalse(containedSystemException(holder, true, false, null, true, false))
+        assertFalse(containedSystemException("other.app", true, true, holder, true, false))
+        assertFalse(containedSystemException(SETTINGS_PACKAGE, true, true, null, false, false))
+        assertFalse(containedSystemException(SETTINGS_PACKAGE, true, true, null, true, true))
+        assertFalse(containedSystemException(holder, false, true, holder, true, false))
+    }
+
+    @Test fun `permission overflow preserves real failures and does not invent one for successes`() {
+        val ok = com.kidslauncher.mdm.server.dto.PermissionResult("app", "camera", "denied", "applied", "")
+        val failed = ok.copy(outcome = "refused", detail = "granted=true")
+        val bounded = PermissionPolicyEnforcer.boundResults(List(280) { ok } + failed)
+        assertTrue(bounded.size == 200)
+        assertTrue(bounded.filter { permissionOutcomeBlocksCompliance(it.outcome) } == listOf(failed))
+        val overflow = PermissionPolicyEnforcer.boundResults(List(210) { failed })
+        assertTrue(overflow.last().outcome == "truncated" && overflow.last().detail.startsWith("11 "))
+    }
+
     @Test fun `Play background services require compatibility and verified containment and stop on exit`() {
         assertTrue(playBackgroundAllowed(true, true))
         assertFalse(playBackgroundAllowed(false, true))

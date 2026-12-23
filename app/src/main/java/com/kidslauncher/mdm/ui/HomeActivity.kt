@@ -73,6 +73,7 @@ class HomeActivity : UIObjectActivity() {
     @Volatile private var childUsePermitted = false
     private var readinessGeneration = 0L
     private var homeResumed = false
+    private var recents: android.app.Dialog? = null
 
     private lateinit var binding: ActivityHomeBinding
     private lateinit var minimalistAdapter: MinimalistHomeAdapter
@@ -285,6 +286,13 @@ class HomeActivity : UIObjectActivity() {
                 }.show()
         }
         binding.homeAllApps.setOnClickListener { if (childUsePermitted) openAppsList(this) }
+        binding.homeRecents.setOnClickListener {
+            if (childUsePermitted && recents == null && !redirectToLockScreenIfLocked()) {
+                recents = recentAppsDialog(this) { homeResumed && childUsePermitted }
+                recents?.setOnDismissListener { recents = null }
+                recents?.show()
+            }
+        }
         binding.homeFindApps.setOnClickListener {
             if (childUsePermitted) openDiscoverApps(this@HomeActivity)
         }
@@ -370,6 +378,7 @@ class HomeActivity : UIObjectActivity() {
     }
 
     override fun onPause() {
+        recents?.dismiss()
         refreshHandler.removeCallbacks(showPendingReadiness)
         homeResumed = false
         childUsePermitted = false
@@ -432,6 +441,7 @@ class HomeActivity : UIObjectActivity() {
             reevaluateLockReasonFromCache(this)
             reconcileKioskMode()
             if (redirectToLockScreenIfLocked()) return
+            binding.homeRecents.isVisible = AppEnforcer.needsLocalRecents(this)
             maybeShowPendingPhotoPreview()
             minimalistAdapter.updateAppsList()
             if (!LauncherPreferences.internal().started()) {

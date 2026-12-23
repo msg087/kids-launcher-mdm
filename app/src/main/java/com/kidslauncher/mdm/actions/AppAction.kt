@@ -35,6 +35,7 @@ class AppAction(val app: AppInfo) {
                 Log.i("Launcher", "Starting ${this.app}")
                 try {
                     AppNetworkPolicy.launch(context, packageName) { launcherApps.startMainActivity(app.componentName, app.user, rect, null) }
+                    RecentLaunches.opened(packageName)
                 } catch (e: SecurityException) {
                     Log.i("Launcher", "Unable to start ${this.app}: ${e.message}")
                     Toast.makeText(
@@ -52,6 +53,7 @@ class AppAction(val app: AppInfo) {
             it.addCategory(Intent.CATEGORY_LAUNCHER)
             try {
                 AppNetworkPolicy.launch(context, packageName) { context.startActivity(it) }
+                RecentLaunches.opened(packageName)
             } catch (_: ActivityNotFoundException) {
                 return false
             }

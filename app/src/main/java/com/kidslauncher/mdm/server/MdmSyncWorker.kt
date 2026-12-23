@@ -202,6 +202,7 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
     // Best-effort - a failed report must never affect the lock decision above.
     try {
         val volume = MediaVolume.evaluate(context)
+        val usage = AppGroups.usageReport(context, policy)
         val response = api.sendStatus(
             StatusReportRequest(
                 googlePlayCompatibility = policy?.googlePlayCompatibility,
@@ -215,7 +216,7 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
                 volumeEnforcement = volume.status,
                 lockReason = reason.name,
                 kioskEngaged = observedLockTaskMode in setOf("locked", "pinned"),
-                installedApps = collectInstalledApps(context),
+                installedApps = collectInstalledApps(context, usage),
                 onlineWipeV1 = dpm.isDeviceOwnerApp(context.packageName),
                 launcherPolicyV2 = true,
                 appVersion = BuildConfig.VERSION_NAME,
@@ -233,7 +234,7 @@ suspend fun performMdmSync(context: Context, policyFailure: (String) -> Unit = {
                 usageAccessGranted = AppGroups.hasUsageAccess(context),
                 usageAccessState = if (AppGroups.hasUsageAccess(context)) "available" else "unavailable",
                 usageAccounting = "usage_events_foreground_best_effort",
-                appGroupUsage = AppGroups.usageReport(context, policy),
+                appGroupUsage = usage.reports,
                 permissionResults = permissionResults,
                 enforcementControls = enforcementControls,
                 desiredLockTaskPackages = desiredLockTaskPackages,
@@ -982,14 +983,13 @@ private suspend fun copyWithProgressReports(
  * (excludes already-hidden apps, a permanent lockout) nor a raw unfiltered PackageManager query
  * (would include core OS packages unsafe to ever suspend).
  */
-private fun collectInstalledApps(context: Context): List<InstalledApp> {
+private fun collectInstalledApps(context: Context, usage: AppGroups.UsageSnapshot): List<InstalledApp> {
     val pm = context.packageManager
     val dangerous = mutableMapOf<String, Boolean>()
     val protected = protectedServicePackages(context)
     val dpm = context.getSystemService(DevicePolicyManager::class.java)
     val admin = ComponentName(context,MdmDeviceAdminReceiver::class.java)
-    val groupStates = AppGroups.evaluate(context, cachedPolicy()).states
-    return (controllablePackages(context) + protected).distinct()
+    return (controllablePackages(context, includeUninstalled = true) + protected).distinct()
         .filter { it != context.packageName }
         .mapNotNull { packageName ->
             try {
@@ -1004,9 +1004,9 @@ private fun collectInstalledApps(context: Context): List<InstalledApp> {
                     versionName = pkg.versionName,
                     versionCode = pkg.longVersionCode,
                     observedEnabled = info.enabled,
-                    accessRestriction = groupStates.firstOrNull {
-                        packageName in it.group.packages && it.blockReason != null
-                    }?.let { "app_group:${it.blockReason}" }
+                    foregroundSeconds = usage.totals?.let { (it[packageName] ?: 0L) / 1000L },
+                    usageDay = usage.day,
+                    accessRestriction = usage.blocked[packageName]?.let { "app_group:$it" }
                         ?: LauncherPreferences.mdm().lockReason().takeIf { it != LockReason.NONE }?.let { "schedule_or_parent_lock:$it" },
                     packageName = packageName,
                     label = pm.getApplicationLabel(info).toString(),

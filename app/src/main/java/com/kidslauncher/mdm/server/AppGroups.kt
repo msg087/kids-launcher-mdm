@@ -23,7 +23,7 @@ import java.util.Locale
 private const val LOG_TAG = "AppGroups"
 
 /** Why an app group's apps are blocked right now - reported to the server by name. */
-enum class GroupBlockReason { PAUSED, OUTSIDE_HOURS, TIME_UP }
+enum class GroupBlockReason { PAUSED, OUTSIDE_HOURS, TIME_UP, LEARNING_GOAL, TRACKING_UNAVAILABLE }
 
 /** [AppGroupPolicy.overrideMode] values - anything else (including null) means "follow the rules". */
 const val GROUP_OVERRIDE_PAUSE = "pause"
@@ -46,7 +46,7 @@ object AppGroupRules {
      * [usedMinutes] null means time can't be counted (no usage access) - the limit is then not
      * enforced rather than blocking the group forever; hours and Pause still apply.
      */
-    fun blockReason(group: AppGroupPolicy, now: Calendar, usedMinutes: Int?): GroupBlockReason? {
+    fun blockReason(group: AppGroupPolicy, now: Calendar, usedMinutes: Int?, learnedMinutes: Int? = null): GroupBlockReason? {
         when (activeOverride(group, now.timeInMillis)) {
             GROUP_OVERRIDE_PAUSE -> return GroupBlockReason.PAUSED
             GROUP_OVERRIDE_ALLOW -> return null
@@ -59,6 +59,12 @@ object AppGroupRules {
         }
         val limit = group.dailyLimitMinutes
         if (limit != null && usedMinutes != null && usedMinutes >= limit) return GroupBlockReason.TIME_UP
+        val goalSkipped = group.timePasses["*"]?.let { it.mode == "goal" && now.timeInMillis < it.untilMs } == true
+        if (group.learningGroupId != null && !goalSkipped) {
+            val goal = group.learningGoalMinutes ?: return GroupBlockReason.TRACKING_UNAVAILABLE
+            if (learnedMinutes == null) return GroupBlockReason.TRACKING_UNAVAILABLE
+            if (learnedMinutes < goal) return GroupBlockReason.LEARNING_GOAL
+        }
         return null
     }
 
@@ -75,14 +81,16 @@ object AppGroupRules {
      * Pure scheduling hint. A usage-limit crossing still needs the service's normal one-minute
      * usage tick because usage time can advance between known clock transitions.
      */
-    fun nextTransitionAt(group: AppGroupPolicy, now: Calendar, usedMinutes: Int?): Long? {
-        val current = blockReason(group, now, usedMinutes)
+    fun nextTransitionAt(group: AppGroupPolicy, now: Calendar, usedMinutes: Int?, learnedMinutes: Int? = null): Long? {
+        val current = blockReason(group, now, usedMinutes, learnedMinutes)
         val cursor = now.clone() as Calendar
         cursor.set(Calendar.SECOND, 0)
         cursor.set(Calendar.MILLISECOND, 0)
         cursor.add(Calendar.MINUTE, 1)
         repeat(8 * 24 * 60) {
-            if (blockReason(group, cursor, usedMinutes) != current) return cursor.timeInMillis
+            val today = cursor.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
+            if (blockReason(group, cursor, if (today) usedMinutes else usedMinutes?.let { 0 },
+                    if (today) learnedMinutes else learnedMinutes?.let { 0 }) != current) return cursor.timeInMillis
             cursor.add(Calendar.MINUTE, 1)
         }
         return group.overrideUntilMs?.takeIf { it > now.timeInMillis }
@@ -144,11 +152,14 @@ object AppGroups {
     /** How far before midnight to read events, so an app already open at midnight is counted. */
     private const val LOOKBACK_MS = 3 * 60 * 60 * 1000L
 
-    data class GroupState(val group: AppGroupPolicy, val usedMinutes: Int?, val blockReason: GroupBlockReason?)
+    data class GroupState(
+        val group: AppGroupPolicy, val usedMinutes: Int?, val blockReason: GroupBlockReason?,
+        val learnedMinutes: Int?, val blocked: Set<String>,
+    )
 
     data class Evaluation(val states: List<GroupState>, val foregroundPackage: String?) {
         val blockedPackages: Set<String>
-            get() = states.filter { it.blockReason != null }.flatMap { it.group.packages }.toSet()
+            get() = states.flatMap { it.blocked }.toSet()
     }
 
     private val NONE = Evaluation(emptyList(), null)
@@ -180,17 +191,34 @@ object AppGroups {
         val groups = effectivePolicy?.appGroups.orEmpty().filter { it.packages.isNotEmpty() }
         if (groups.isEmpty()) return NONE
         val usage = foregroundToday(context, now)
-        val states = groups.map { group ->
-            val used = usage?.first?.let { totals ->
-                (group.packages.sumOf { totals[it] ?: 0L } / 60_000L).toInt()
-            }
-            GroupState(group, used, AppGroupRules.blockReason(group, now, used))
-        }
-        return Evaluation(states, usage?.second)
+        return Evaluation(groupStates(groups, usage?.first, now), usage?.second)
     }
 
-    /** For the status report: every group's minutes used today and block reason. */
-    fun usageReport(context: Context, policy: PolicyResponse?): List<AppGroupUsageReport> {
+    internal fun groupStates(groups: List<AppGroupPolicy>, totals: Map<String, Long>?, now: Calendar): List<GroupState> {
+        val minutes = groups.filter { it.packages.isNotEmpty() }.associate { group ->
+            group.id to totals?.let { (group.packages.distinct().sumOf { pkg -> it[pkg] ?: 0L } / 60_000L).toInt() }
+        }
+        return groups.map { group ->
+            val used = minutes[group.id]
+            val learned = minutes[group.learningGroupId]
+            val reason = AppGroupRules.blockReason(group, now, used, learned)
+            val goalOnly = reason == GroupBlockReason.LEARNING_GOAL || reason == GroupBlockReason.TRACKING_UNAVAILABLE
+            val blocked = if (reason == null) emptySet() else group.packages.filterTo(mutableSetOf()) { pkg ->
+                val pass = group.timePasses[pkg]
+                pass == null || now.timeInMillis >= pass.untilMs ||
+                    !(pass.mode == "allow" || (pass.mode == "goal" && goalOnly))
+            }
+            GroupState(group, used, reason, learned, blocked)
+        }
+    }
+
+    data class UsageSnapshot(
+        val day: String, val totals: Map<String, Long>?, val reports: List<AppGroupUsageReport>,
+        val blocked: Map<String, GroupBlockReason>,
+    )
+
+    /** One device-local snapshot for group progress and individual app inventory. */
+    fun usageReport(context: Context, policy: PolicyResponse?): UsageSnapshot {
         val mdm = LauncherPreferences.mdm()
         val overrideActive = OfflineOverride.isActive() || mdm.restrictionsPaused()
         val now = Calendar.getInstance()
@@ -200,16 +228,20 @@ object AppGroups {
         )
         // Count time even while restrictions are lifted, so the parent still sees it - just
         // nothing is blocked then.
-        val counted = evaluate(context, policy, now).states.associateBy { it.group.id }
-        return policy?.appGroups.orEmpty().map { group ->
-            val state = counted[group.id]
+        val totals = foregroundToday(context, now)?.first
+        val blocked = mutableMapOf<String, GroupBlockReason>()
+        val reports = groupStates(policy?.appGroups.orEmpty(), totals, now).map { state ->
+            if (!overrideActive && state.blockReason != null) {
+                state.blocked.forEach { blocked[it] = state.blockReason }
+            }
             AppGroupUsageReport(
-                groupId = group.id,
-                usedMinutes = state?.usedMinutes,
+                groupId = state.group.id,
+                usedMinutes = state.usedMinutes,
                 day = day,
-                blockedReason = if (overrideActive) null else state?.blockReason?.name,
+                blockedReason = if (overrideActive) null else state.blockReason?.name,
             )
         }
+        return UsageSnapshot(day, totals, reports, blocked)
     }
 
     /**
@@ -246,9 +278,12 @@ object AppGroups {
             val now = Calendar.getInstance()
             val evaluation = evaluate(context, effectivePolicy, now)
             if (evaluation.blockedPackages != lastApplied) enforce(context, effectivePolicy, evaluation)
-            return evaluation.states.mapNotNull { state ->
-                AppGroupRules.nextTransitionAt(state.group, now, state.usedMinutes)
-            }.minOrNull()
+            return evaluation.states.minOfOrNull { state ->
+                val expiry = state.group.timePasses.values.map { it.untilMs }.filter { it > now.timeInMillis }.minOrNull()
+                minOf(expiry ?: Long.MAX_VALUE, AppGroupRules.nextTransitionAt(
+                    state.group, now, state.usedMinutes, state.learnedMinutes
+                ) ?: Long.MAX_VALUE)
+            }?.takeUnless { it == Long.MAX_VALUE }
         } catch (e: Exception) {
             Log.w(LOG_TAG, "App group tick failed", e)
             return null
@@ -272,6 +307,8 @@ object AppGroups {
         val message = when (state?.blockReason) {
             GroupBlockReason.TIME_UP -> context.getString(R.string.app_group_time_up, state.group.name)
             GroupBlockReason.OUTSIDE_HOURS -> context.getString(R.string.app_group_outside_hours, state.group.name)
+            GroupBlockReason.LEARNING_GOAL -> context.getString(R.string.app_group_learning_goal, state.group.name)
+            GroupBlockReason.TRACKING_UNAVAILABLE -> context.getString(R.string.app_group_tracking_unavailable)
             else -> context.getString(R.string.app_group_paused, state?.group?.name.orEmpty())
         }
         Handler(Looper.getMainLooper()).post {
