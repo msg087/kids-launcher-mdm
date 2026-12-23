@@ -1,4 +1,5 @@
 <resources>
+    <dimen name="home_dock_item_width">92dp</dimen>
     <dimen name="home_product_icon_small">64dp</dimen>
     <dimen name="home_product_icon_medium">72dp</dimen>
     <dimen name="home_product_icon_large">80dp</dimen>

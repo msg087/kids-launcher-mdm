@@ -60,16 +60,25 @@ internal class HomeAppearance(private val context: Context) {
     }
 
     /** Applies lightweight chrome only. Photo decoding belongs on an IO dispatcher. */
-    fun applyChrome(container: View, dock: LinearLayout, header: View) {
+    fun applyChrome(container: View, dock: LinearLayout, surface: View) {
         container.background = wallpaperDrawable()
         val accent = accentColor()
-        dock.setBackgroundColor(if (theme == 1) 0xeef7f7fa.toInt() else 0xd9222730.toInt())
-        // The title remains white over custom photos, so keep its backing dark enough
-        // independently of the wallpaper and the light-dock preference.
-        header.setBackgroundColor(Color.argb(224, 32, 32, 56))
+        val density = context.resources.displayMetrics.density
+        (surface.background?.mutate() as? GradientDrawable)?.apply {
+            setColor(if (theme == 1) 0xf7fafaff.toInt() else 0xf01c2335.toInt())
+            setStroke(density.toInt().coerceAtLeast(1), if (theme == 1) 0x240d1834 else 0x33ffffff)
+        }
         for (index in 0 until dock.childCount) (dock.getChildAt(index) as? TextView)?.let { button ->
-            button.setTextColor(accent)
-            button.compoundDrawablesRelative.filterNotNull().forEach { it.setTint(accent) }
+            button.setTextColor(if (theme == 1) 0xff20283b.toInt() else Color.WHITE)
+            button.compoundDrawablesRelative.filterNotNull().forEach { it.mutate().setTint(accent) }
+            val mask = GradientDrawable().apply {
+                cornerRadius = 23 * density
+                setColor(Color.WHITE)
+            }
+            button.background = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf((accent and 0xffffff) or 0x44000000),
+                null, mask,
+            )
         }
     }
 

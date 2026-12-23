@@ -43,6 +43,14 @@
         android:key="settings_mdm_play_signin"
         android:title="@string/settings_mdm_play_signin"
         android:summary="@string/settings_mdm_play_signin_summary" />
+    <Preference android:key="settings_mdm_play_games"
+        android:title="Play Games sign-in"
+        android:summary="If a game shows “App not available” at startup, choose a default Play Games profile or sign out for that game. Open while restrictions are paused." />
+
+    <Preference android:key="settings_mdm_navigation"
+        android:title="Home and Back buttons"
+        android:summary="If swiping up gets stuck in games, choose three-button navigation. In full screen, swipe up once to reveal Home. Open while restrictions are paused." />
+
     <Preference android:key="settings_mdm_google_device_setup"
         android:title="Set up Google account on this tablet"
         android:summary="Parent-only, five-minute setup using Google's authenticator. Requires dashboard compatibility opt-in; does not use the server's account." />

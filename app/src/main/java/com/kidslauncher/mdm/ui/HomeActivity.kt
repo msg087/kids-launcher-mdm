@@ -161,7 +161,7 @@ class HomeActivity : UIObjectActivity() {
         fun updateGridSpan() {
             val configured = homeAppearance.columns
             val density = resources.displayMetrics.density
-            val availableWidth = binding.homeMinimalistList.width
+            val availableWidth = binding.homeMinimalistList.run { width - paddingLeft - paddingRight }
             // A saved tablet preference must not force 80dp icons or enlarged labels into tiny
             // phone cells. Keep the preference intact, but use fewer columns until space returns.
             val iconCellWidth = homeAppearance.iconSizePx() + (32 * density).toInt()
@@ -185,7 +185,7 @@ class HomeActivity : UIObjectActivity() {
             homeAppearance.applyChrome(
                 binding.homeMinimalistContainer,
                 binding.homeDock,
-                binding.homeProductHeader,
+                binding.homeDockSurface,
             )
             updateGridSpan()
             minimalistAdapter.notifyDataSetChanged()
@@ -250,8 +250,7 @@ class HomeActivity : UIObjectActivity() {
         binding.homeFindApps.setOnClickListener {
             if (childUsePermitted) openDiscoverApps(this@HomeActivity)
         }
-        binding.homeParentSettings.setOnClickListener { openSettings(this) }
-        binding.homeProductHeader.setOnLongClickListener {
+        binding.homePersonalize.setOnLongClickListener {
             openSettings(this)
             true
         }

@@ -182,6 +182,15 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
                 .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION))
             true
         }
+        findPreference<Preference>("settings_mdm_play_games")?.setOnPreferenceClickListener {
+            openParentPanel("com.google.android.gms", "com.google.android.gms.games.ui.settings.LAUNCH_GAMES_SETTINGS_V2")
+            true
+        }
+        findPreference<Preference>("settings_mdm_navigation")?.setOnPreferenceClickListener {
+            openParentPanel("com.android.settings", "com.android.settings.NAVIGATION_MODE_SETTINGS",
+                "com.android.settings.NAVIGATION_SETTINGS", "com.zui.settings.navigation_settings")
+            true
+        }
         findPreference<Preference>("settings_mdm_google_device_setup")?.setOnPreferenceClickListener {
             val settings=activity as? SettingsActivity
             if(settings?.hasParentAuthorization()==true) {
@@ -284,6 +293,36 @@ class SettingsFragmentLauncher : PreferenceFragmentCompat() {
      * offline override - which expires by itself after two hours if this screen never comes back
      * (process killed, etc.) - and put back in [onResume].
      */
+    // Never relax child policy or grant the whole GMS/Settings package for a single panel.
+    private fun openParentPanel(target: String, vararg actions: String) {
+        val host = activity as? SettingsActivity ?: return
+        if (!host.hasParentAuthorization()) {
+            host.finish()
+            return
+        }
+        if (!LauncherPreferences.mdm().restrictionsPaused() ||
+            host.getSystemService(android.app.ActivityManager::class.java).lockTaskModeState !=
+                android.app.ActivityManager.LOCK_TASK_MODE_NONE) {
+            Toast.makeText(host, "Pause restrictions first. Re-enable them before returning the tablet.", Toast.LENGTH_LONG).show()
+            return
+        }
+        for (action in actions) {
+            val panel = Intent(action).setPackage(target)
+            val info = host.packageManager.resolveActivity(panel, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo ?: continue
+            if (!info.exported || info.packageName != target ||
+                info.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM == 0) continue
+            try {
+                startActivity(panel.setClassName(target, info.name))
+                return
+            } catch (_: ActivityNotFoundException) {
+                continue
+            } catch (_: SecurityException) {
+                continue
+            }
+        }
+        Toast.makeText(host, "This shortcut is unavailable. Open the panel from Android Settings.", Toast.LENGTH_LONG).show()
+    }
+
     private fun openUsageAccessSettings(context: Context) {
         if (AppGroups.hasUsageAccess(context)) {
             Toast.makeText(context, R.string.settings_mdm_usage_access_granted, Toast.LENGTH_SHORT).show()
