@@ -3,16 +3,24 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:padding="16dp"
+    android:paddingHorizontal="16dp"
     android:background="?android:attr/colorBackground">
 
-    <TextView
-        android:id="@+id/discover_title"
-        android:layout_width="wrap_content"
+    <LinearLayout
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="@string/discover_product_title"
-        android:textAppearance="@style/TextAppearance.Widget.AppCompat.Toolbar.Title"
-        android:textSize="30sp" />
+        android:minHeight="64dp"
+        android:gravity="center_vertical">
+        <ImageButton android:id="@+id/discover_back" style="@style/LauncherBackButton" />
+        <TextView
+            android:id="@+id/discover_title"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:text="@string/discover_product_title"
+            android:textAppearance="@style/TextAppearance.Widget.AppCompat.Toolbar.Title"
+            android:textSize="22sp" />
+    </LinearLayout>
 
     <TextView
         android:layout_width="wrap_content"
@@ -71,6 +79,9 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:background="@drawable/discover_search"
+            android:minHeight="48dp"
+            android:textColor="@android:color/white"
+            android:textColorHint="#BDC9D4"
             android:hint="@string/find_apps_search_hint"
             android:imeOptions="actionSearch"
             android:inputType="text" />

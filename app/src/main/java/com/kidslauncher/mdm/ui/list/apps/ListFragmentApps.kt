@@ -6,7 +6,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.fragment.app.Fragment
-import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.core.view.isVisible
 import com.kidslauncher.mdm.apps.AppFilter
 import com.kidslauncher.mdm.databinding.ListAppsBinding
@@ -35,7 +35,7 @@ class ListFragmentApps : Fragment(), UIObject {
         inflater: LayoutInflater, container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        binding = ListAppsBinding.inflate(inflater)
+        binding = ListAppsBinding.inflate(inflater, container, false)
         binding.listFindApps.setOnClickListener { openDiscoverApps(requireContext()) }
         return binding.root
     }
@@ -46,6 +46,7 @@ class ListFragmentApps : Fragment(), UIObject {
         LauncherPreferences.getSharedPreferences()
             .registerOnSharedPreferenceChangeListener(sharedPreferencesListener)
         binding.listFindApps.isVisible = LauncherPreferences.mdm().enrolled()
+        appsRecyclerAdapter.updateAppsList()
     }
 
     override fun onStop() {
@@ -59,6 +60,7 @@ class ListFragmentApps : Fragment(), UIObject {
 
     override fun adjustLayout() {
         val listActivity = (activity as? AbstractListActivity) ?: return
+        if (binding.listAppsRview.adapter != null) return
 
         appsRecyclerAdapter =
             AppsRecyclerAdapter(
@@ -75,7 +77,14 @@ class ListFragmentApps : Fragment(), UIObject {
         binding.listAppsRview.apply {
             // improve performance (since content changes don't change the layout size)
             setHasFixedSize(true)
-            layoutManager = LinearLayoutManager(context)
+            val grid = GridLayoutManager(context, 1)
+            layoutManager = grid
+            addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+                val minWidth = 300 * resources.displayMetrics.density *
+                    resources.configuration.fontScale.coerceAtLeast(1f)
+                val columns = ((right - left) / minWidth).toInt().coerceIn(1, 3)
+                if (grid.spanCount != columns) grid.spanCount = columns
+            }
             adapter = appsRecyclerAdapter
         }
     }

@@ -28,14 +28,6 @@ sealed class AbstractListActivity : UIObjectActivity() {
         }
     }
 
-    override fun onPause() {
-        super.onPause()
-
-        // ensure that the activity closes then an app is launched
-        // and when the user navigates to recent apps
-        finish()
-    }
-
     companion object {
         const val KEY_HIDDEN_VISIBILITY = "hiddenVisibility"
         const val KEY_PINNED_VISIBILITY = "pinnedVisibility"

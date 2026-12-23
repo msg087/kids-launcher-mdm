@@ -52,6 +52,11 @@ class AppsRecyclerAdapter(
 
         init {
             itemView.setOnClickListener(this)
+            itemView.setOnLongClickListener {
+                val app = appsListDisplayed.getOrNull(bindingAdapterPosition) ?: return@setOnLongClickListener false
+                showAppContextMenu(activity, img, app)
+                true
+            }
         }
     }
 
@@ -65,15 +70,6 @@ class AppsRecyclerAdapter(
 
         viewHolder.textView.text = appLabel
 
-        viewHolder.textView.setOnLongClickListener {
-            showAppContextMenu(activity, viewHolder.img, appsListDisplayed[i]); true
-        }
-        viewHolder.img.setOnLongClickListener {
-            showAppContextMenu(activity, viewHolder.img, appsListDisplayed[i]); true
-        }
-        // ensure onClicks are actually caught
-        viewHolder.textView.setOnClickListener { viewHolder.onClick(viewHolder.textView) }
-        viewHolder.img.setOnClickListener { viewHolder.onClick(viewHolder.img) }
     }
 
     override fun getItemCount(): Int {

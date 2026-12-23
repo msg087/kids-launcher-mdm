@@ -1,12 +1,14 @@
 package com.kidslauncher.mdm.ui.list
 
-import android.os.Build
 import android.os.Bundle
-import android.window.OnBackInvokedDispatcher
 import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.apps.AppFilter
 import com.kidslauncher.mdm.databinding.ActivityListBinding
 import com.kidslauncher.mdm.openSettings
+import com.kidslauncher.mdm.preferences.LauncherPreferences
+import com.kidslauncher.mdm.server.LockReason
+import com.kidslauncher.mdm.server.reevaluateLockReasonFromCache
+import com.kidslauncher.mdm.ui.LockActivity
 
 /**
  * The [AppListActivity] is used to view all apps and edit their settings.
@@ -17,20 +19,21 @@ class AppListActivity : AbstractListActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_OVERLAY
-            ) {
-                finish()
-            }
-        }
-
         // Initialise layout
         binding = ActivityListBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
         binding.listSettings.setOnClickListener {
             openSettings(this@AppListActivity)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        reevaluateLockReasonFromCache(this)
+        if (LauncherPreferences.mdm().lockReason() != LockReason.NONE) {
+            LockActivity.start(this)
+            finish()
         }
     }
 

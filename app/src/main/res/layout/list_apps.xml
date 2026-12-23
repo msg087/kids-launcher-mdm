@@ -12,6 +12,12 @@
         android:layout_height="wrap_content"
         android:layout_marginStart="16dp"
         android:layout_marginTop="8dp"
+        android:layout_marginBottom="8dp"
+        android:minHeight="48dp"
+        android:textAllCaps="false"
+        android:drawableStart="@drawable/home_product_icon_find"
+        android:drawableTint="?android:attr/textColorPrimary"
+        android:drawablePadding="8dp"
         android:text="@string/find_apps" />
 
     <androidx.recyclerview.widget.RecyclerView

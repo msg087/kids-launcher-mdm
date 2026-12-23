@@ -98,6 +98,7 @@
 
         <activity
             android:name=".ui.HomeActivity"
+            android:resumeWhilePausing="true"
             android:clearTaskOnLaunch="true"
             android:configChanges="orientation|screenSize"
             android:directBootAware="true"

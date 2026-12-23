@@ -1,0 +1,12 @@
+<resources>
+    <string name="launcher_back">Back</string>
+    <style name="LauncherBackButton" parent="@style/Widget.AppCompat.ImageButton">
+        <item name="android:layout_width">48dp</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:padding">12dp</item>
+        <item name="android:background">?attr/selectableItemBackgroundBorderless</item>
+        <item name="android:contentDescription">@string/launcher_back</item>
+        <item name="android:src">?attr/homeAsUpIndicator</item>
+        <item name="android:tint">?android:attr/textColorPrimary</item>
+    </style>
+</resources>

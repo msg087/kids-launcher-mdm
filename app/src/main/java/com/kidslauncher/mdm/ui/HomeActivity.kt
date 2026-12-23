@@ -99,6 +99,44 @@ class HomeActivity : UIObjectActivity() {
         }
 
     private val refreshHandler = Handler(Looper.getMainLooper())
+    private val showPendingReadiness = Runnable {
+        if (homeResumed && !childUsePermitted && !bootLocked && !isDestroyed && !isFinishing) {
+            binding.homeSetupPanel.visibility = View.VISIBLE
+        }
+    }
+    // Lenovo Quickstep can move LAST_TASK above HOME just after dispatching a Home
+    // intent. Check after the animation, unless the user has already interacted.
+    private val finishHomeGesture = Runnable {
+        if (homeResumed || isFinishing || isDestroyed || bootLocked || !isUserUnlocked(this) ||
+            getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked ||
+            !getSystemService(android.os.PowerManager::class.java).isInteractive ||
+            LauncherPreferences.mdm().lockReason() != LockReason.NONE ||
+            !LauncherPreferences.mdm().kioskEnabled() ||
+            com.kidslauncher.mdm.server.ParentGoogleSetup.isActive()) return@Runnable
+        val manager = getSystemService(ActivityManager::class.java)
+        if (manager.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_LOCKED) return@Runnable
+        runCatching {
+            manager.appTasks.firstOrNull { it.taskInfo.taskId == taskId &&
+                it.taskInfo.topActivity == componentName }?.let {
+                android.util.Log.i("HomeActivity", "Retrying interrupted Lenovo Home gesture")
+                it.moveToFront()
+            }
+        }.onFailure { android.util.Log.w("HomeActivity", "Home gesture retry unavailable", it) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        refreshHandler.removeCallbacks(finishHomeGesture)
+        if (!bootLocked && Build.MODEL == "TB336FU" &&
+            intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
+            refreshHandler.postDelayed(finishHomeGesture, 450)
+        }
+    }
+
+    override fun onUserInteraction() {
+        refreshHandler.removeCallbacks(finishHomeGesture)
+        super.onUserInteraction()
+    }
     private var observingWizard = false
     private val wizardObserver = object : ContentObserver(refreshHandler) {
         override fun onChange(selfChange: Boolean) {
@@ -309,12 +347,15 @@ class HomeActivity : UIObjectActivity() {
         if (bootLocked) return
         homeResumed = true
         binding.homeMinimalistContainer.visibility = View.INVISIBLE
-        binding.homeSetupPanel.visibility = View.VISIBLE
         binding.homeFindApps.isVisible = false
         if (observingWizard || !androidSetupComplete(this)) {
+            binding.homeSetupPanel.visibility = View.VISIBLE
             binding.homeSetupMessage.setText(R.string.home_android_setup_pending)
             return
         }
+        // A routine trip back from a game shouldn't flash the provisioning card.
+        // Keep child routes hidden until the fresh readiness check completes.
+        if (!binding.homeSetupPanel.isVisible) refreshHandler.postDelayed(showPendingReadiness, 300)
         // Deliberately triggered here, not from Application.onCreate() - see TsnetClient's own
         // doc comment on the GrapheneOS hardened_malloc / native-crash risk this sidesteps by
         // waiting until the launcher has actually rendered instead of racing the very first UI
@@ -329,6 +370,7 @@ class HomeActivity : UIObjectActivity() {
     }
 
     override fun onPause() {
+        refreshHandler.removeCallbacks(showPendingReadiness)
         homeResumed = false
         childUsePermitted = false
         readinessGeneration++
@@ -378,6 +420,7 @@ class HomeActivity : UIObjectActivity() {
     }
 
     private fun renderSetupReadiness(readiness: SetupReadiness) {
+        refreshHandler.removeCallbacks(showPendingReadiness)
         childUsePermitted = readiness.childUsePermitted
         binding.homeMinimalistContainer.visibility =
             if (readiness.childUsePermitted) View.VISIBLE else View.INVISIBLE
@@ -683,6 +726,7 @@ class HomeActivity : UIObjectActivity() {
     }
 
     override fun onDestroy() {
+        refreshHandler.removeCallbacks(finishHomeGesture)
         unlockReceiver?.let { unregisterReceiver(it) }
         unlockReceiver = null
         if (!bootLocked) {

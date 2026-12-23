@@ -58,6 +58,14 @@ class DiscoverAppsActivity : AppCompatActivity() {
         LauncherPreferences.theme().colorTheme().applyToTheme(theme)
         binding = ActivityDiscoverAppsBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        binding.discoverBack.setOnClickListener { finish() }
+        val gutter = binding.root.paddingLeft
+        binding.root.setOnApplyWindowInsetsListener { view, insets ->
+            val edges = insets.getInsets(android.view.WindowInsets.Type.systemBars() or
+                android.view.WindowInsets.Type.displayCutout() or android.view.WindowInsets.Type.ime())
+            view.setPadding(gutter + edges.left, edges.top, gutter + edges.right, edges.bottom)
+            insets
+        }
         binding.discoverResults.layoutManager = GridLayoutManager(this, 2)
         binding.discoverResults.adapter = discoverAdapter
         updateGridColumns()
@@ -76,12 +84,18 @@ class DiscoverAppsActivity : AppCompatActivity() {
                 }
             })
         }
-        binding.discoverSearch.setOnClickListener { search() }
+        fun submitSearch() {
+            typing?.cancel()
+            binding.discoverQuery.clearFocus()
+            window.insetsController?.hide(android.view.WindowInsets.Type.ime())
+            search()
+        }
+        binding.discoverSearch.setOnClickListener { submitSearch() }
         binding.discoverQuery.setOnEditorActionListener { _: TextView, actionId, event ->
             if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH ||
-                event?.keyCode == KeyEvent.KEYCODE_ENTER
+                (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
             ) {
-                search()
+                submitSearch()
                 true
             } else false
         }
