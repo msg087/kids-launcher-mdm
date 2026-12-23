@@ -5,12 +5,63 @@ import com.kidslauncher.mdm.server.ForegroundEvent.Kind.RESUMED
 import com.kidslauncher.mdm.server.ForegroundEvent.Kind.SCREEN_OFF
 import com.kidslauncher.mdm.server.dto.AppGroupPolicy
 import com.kidslauncher.mdm.server.dto.TimePass
+import com.kidslauncher.mdm.server.dto.PolicyResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.util.Calendar
 
 class AppGroupRulesTest {
+    @Test
+    fun `offline passes expire on either clock and never carry across boot or policy changes`() {
+        val pass = OfflineParentPasses.Pass("tablet", 7, 3, 100, 200, 110)
+        val policy = PolicyResponse(policyEpoch = "tablet", policyRevision = 7, appGroups = listOf(
+            AppGroupPolicy(-2, "Paused", listOf("game", "other"), overrideMode = "pause"),
+            group(limit = 10).copy(packages = listOf("game"))
+        ))
+        assertEquals(true, pass.active(policy, 3, 150, 60))
+        assertEquals(false, pass.active(policy, 3, 200, 60))
+        assertEquals(false, pass.active(policy, 3, 150, 110))
+        assertEquals(false, pass.active(policy, 4, 150, 60))
+        assertEquals(false, pass.active(policy.copy(policyRevision = 8), 3, 150, 60))
+        assertEquals(false, pass.active(policy.copy(policyEpoch = "other"), 3, 150, 60))
+        val applied = OfflineParentPasses.withPasses(policy, mapOf("game" to pass))
+        assertEquals(setOf("game"), applied.first().timePasses.keys)
+        assertEquals(policy.appGroups.last(), applied.last())
+        assertEquals(emptyMap<String, TimePass>(), policy.appGroups.first().timePasses)
+    }
+    @Test
+    fun `learn first covers new and grouped apps and resets manual sessions at midnight`() {
+        val learning = group().copy(id = 4, packages = listOf("books", "math"),
+            learnFirstMinutes = 10, learnFirstDaily = true)
+        val totals = mapOf("books" to 330_000L, "math" to 270_000L)
+        val session = learning.copy(learnFirstAction = "start", learnFirstAtMs = 200L)
+        assertEquals(0, AppGroups.learningRemaining(learning, 100, totals, null))
+        assertEquals(8, AppGroups.learningRemaining(session, 100, totals, mapOf("books" to 120_000L)))
+        assertNull(AppGroups.learningRemaining(session, 100, null, null))
+        val skip = session.copy(learnFirstAction = "skip")
+        assertEquals(0, AppGroups.learningRemaining(skip, 100, null, null))
+        assertEquals(10, AppGroups.learningRemaining(skip, 300, emptyMap(), null))
+        assertEquals(0, AppGroups.learningRemaining(session.copy(learnFirstDaily = false), 300, null, null))
+        val games = group().copy(packages = listOf("race", "other"), timePasses = mapOf("race" to TimePass("allow", 500)))
+        val apps = setOf("books", "math", "race", "other", "new", "com.android.vending")
+        assertEquals(setOf("other", "new"), AppGroups.learningBlocked(learning, listOf(games), apps, 499))
+        assertEquals(setOf("race", "other", "new"), AppGroups.learningBlocked(learning, listOf(games), apps, 500))
+    }
+
+    @Test
+    fun `individual resume expires offline and cannot skip learning or other limits`() {
+        val now = at(10, 0)
+        val pause = AppGroupPolicy(-2, "Paused", listOf("game"), overrideMode = "pause",
+            timePasses = mapOf("game" to TimePass("allow", now.timeInMillis + 60_000)))
+        val learning = group().copy(packages = listOf("books"))
+        assertEquals(setOf("game"), AppGroups.learningBlocked(learning, listOf(pause), setOf("game"), now.timeInMillis))
+        val games = group(limit = 10).copy(packages = listOf("game"))
+        fun blocked() = AppGroups.groupStates(listOf(pause, games), mapOf("game" to 600_000L), now).map { it.blocked }
+        assertEquals(listOf(emptySet<String>(), setOf("game")), blocked())
+        now.add(Calendar.MINUTE, 1)
+        assertEquals(listOf(setOf("game"), setOf("game")), blocked())
+    }
     @Test
     fun `individual passes expire offline and a goal skip cannot bypass group hours or limits`() {
         val now = at(10, 0)

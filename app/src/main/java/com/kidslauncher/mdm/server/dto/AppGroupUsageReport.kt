@@ -12,4 +12,6 @@ data class AppGroupUsageReport(
     val usedMinutes: Int?,
     val day: String,
     val blockedReason: String?,
+    val learnFirstAtMs: Long? = null,
+    val learnFirstRemaining: Int? = null,
 )

@@ -3,14 +3,12 @@ package com.kidslauncher.mdm.ui.minimalist
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.view.Gravity
 import android.view.View
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.ImageButton
 import com.kidslauncher.mdm.R
 import kotlin.math.max
 
@@ -60,25 +58,13 @@ internal class HomeAppearance(private val context: Context) {
     }
 
     /** Applies lightweight chrome only. Photo decoding belongs on an IO dispatcher. */
-    fun applyChrome(container: View, dock: LinearLayout, surface: View) {
+    fun applyChrome(container: View, settings: ImageButton) {
         container.background = wallpaperDrawable()
-        val accent = accentColor()
+        settings.setColorFilter(accentColor())
         val density = context.resources.displayMetrics.density
-        (surface.background?.mutate() as? GradientDrawable)?.apply {
+        (settings.background?.mutate() as? GradientDrawable)?.apply {
             setColor(if (theme == 1) 0xf7fafaff.toInt() else 0xf01c2335.toInt())
             setStroke(density.toInt().coerceAtLeast(1), if (theme == 1) 0x240d1834 else 0x33ffffff)
-        }
-        for (index in 0 until dock.childCount) (dock.getChildAt(index) as? TextView)?.let { button ->
-            button.setTextColor(if (theme == 1) 0xff20283b.toInt() else Color.WHITE)
-            button.compoundDrawablesRelative.filterNotNull().forEach { it.mutate().setTint(accent) }
-            val mask = GradientDrawable().apply {
-                cornerRadius = 23 * density
-                setColor(Color.WHITE)
-            }
-            button.background = android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf((accent and 0xffffff) or 0x44000000),
-                null, mask,
-            )
         }
     }
 

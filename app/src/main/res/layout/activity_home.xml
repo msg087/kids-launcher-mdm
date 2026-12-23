@@ -20,60 +20,48 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent">
 
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginHorizontal="16dp"
+            android:layout_marginTop="12dp"
+            android:orientation="horizontal"
+            android:gravity="end|center_vertical">
+            <TextView
+                android:id="@+id/home_learning"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="12dp"
+                android:background="@drawable/home_product_dock_background"
+                android:gravity="center"
+                android:minHeight="48dp"
+                android:padding="12dp"
+                android:textColor="@android:color/white"
+                android:textSize="16sp"
+                android:visibility="gone" />
+            <ImageButton
+                android:id="@+id/home_settings"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="@drawable/home_product_dock_background"
+                android:contentDescription="@string/settings"
+                android:foreground="?android:attr/selectableItemBackgroundBorderless"
+                android:padding="12dp"
+                android:src="@drawable/baseline_settings_24" />
+        </LinearLayout>
+
         <androidx.recyclerview.widget.RecyclerView
             android:id="@+id/home_minimalist_list"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
             android:paddingStart="24dp"
-            android:paddingTop="28dp"
+            android:paddingTop="8dp"
             android:paddingEnd="24dp"
             android:paddingBottom="12dp"
             android:clipToPadding="false"
             tools:listitem="@layout/home_app_tile" />
-
-        <HorizontalScrollView
-            android:id="@+id/home_dock_surface"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginHorizontal="10dp"
-            android:layout_marginBottom="12dp"
-            android:elevation="6dp"
-            android:scrollbars="none"
-            android:clipToOutline="true"
-            android:background="@drawable/home_product_dock_background"
-            android:overScrollMode="ifContentScrolls">
-            <LinearLayout
-                android:id="@+id/home_dock"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:measureWithLargestChild="true"
-                android:gravity="center"
-                android:orientation="horizontal">
-                <Button
-                    android:id="@+id/home_all_apps"
-                    style="@style/HomeDockButton"
-                    android:drawableTop="@drawable/home_product_icon_apps"
-                    android:text="@string/list_title_view" />
-                <Button
-                    android:id="@+id/home_recents"
-                    style="@style/HomeDockButton"
-                    android:drawableTop="@drawable/home_icon_recents"
-                    android:text="@string/home_recents"
-                    android:visibility="gone" />
-                <Button
-                    android:id="@+id/home_find_apps"
-                    style="@style/HomeDockButton"
-                    android:drawableTop="@drawable/home_product_icon_find"
-                    android:text="@string/find_apps" />
-                <Button
-                    android:id="@+id/home_personalize"
-                    style="@style/HomeDockButton"
-                    android:drawableTop="@drawable/home_product_icon_appearance"
-                    android:text="@string/home_dock_style" />
-            </LinearLayout>
-        </HorizontalScrollView>
 
     </LinearLayout>
 

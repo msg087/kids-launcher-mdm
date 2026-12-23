@@ -26,4 +26,8 @@ data class AppGroupPolicy(
     val learningGroupId: Long? = null,
     val learningGoalMinutes: Int? = null,
     val timePasses: Map<String, TimePass> = emptyMap(),
+    val learnFirstMinutes: Int? = null,
+    val learnFirstDaily: Boolean = false,
+    val learnFirstAction: String? = null,
+    val learnFirstAtMs: Long? = null,
 )

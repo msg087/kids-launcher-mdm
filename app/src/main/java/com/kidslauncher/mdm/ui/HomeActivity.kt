@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.MotionEvent
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.ImageView
@@ -58,7 +59,7 @@ private const val LOCK_REASON_REFRESH_INTERVAL_MS = 60_000L
 
 /**
  * [HomeActivity] is the actual application launcher.
- * It shows a reorderable app grid, with the drawer and catalog available in the dock.
+ * It shows a reorderable app grid, with secondary actions behind one settings icon.
  *
  * Direct-boot-aware (the only such component in this app), so it - not the Settings app's
  * FallbackHome - is what Android starts as HOME before the first unlock after a reboot. In that
@@ -74,6 +75,10 @@ class HomeActivity : UIObjectActivity() {
     private var readinessGeneration = 0L
     private var homeResumed = false
     private var recents: android.app.Dialog? = null
+    private val parentPasses = ParentPassDialog(this) {
+        !bootLocked && homeResumed && childUsePermitted && !isFinishing && !isDestroyed &&
+            !redirectToLockScreenIfLocked()
+    }
 
     private lateinit var binding: ActivityHomeBinding
     private lateinit var minimalistAdapter: MinimalistHomeAdapter
@@ -100,6 +105,69 @@ class HomeActivity : UIObjectActivity() {
         }
 
     private val refreshHandler = Handler(Looper.getMainLooper())
+    // Android owns the navigation edge. Observe upward holds just above it.
+    private var trackingDock = false
+    private var dockX = 0f
+    private var dockY = 0f
+    private var holdX = 0f
+    private var holdY = 0f
+    private var holding = false
+    private val openHeldRecents = Runnable {
+        cancelDockGesture()
+        if (homeResumed && childUsePermitted && hasWindowFocus() && !bootLocked &&
+            !photoPreviewShowing && recents == null && binding.homeSettings.isShown &&
+            AppEnforcer.needsLocalRecents(this)) {
+            binding.homeSettings.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            showRecents()
+        }
+    }
+
+    private fun showRecents() {
+        if (!homeResumed || !childUsePermitted || recents != null || redirectToLockScreenIfLocked() ||
+            !AppEnforcer.needsLocalRecents(this)) return
+        recents = recentAppsDialog(this) { homeResumed && childUsePermitted }
+        recents?.setOnDismissListener { recents = null }
+        recents?.show()
+    }
+
+    private fun cancelDockGesture() {
+        refreshHandler.removeCallbacks(openHeldRecents)
+        trackingDock = false
+        holding = false
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val density = resources.displayMetrics.density
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                cancelDockGesture()
+                dockX = event.x
+                dockY = event.y
+                trackingDock = !bootLocked && homeResumed && childUsePermitted &&
+                    !photoPreviewShowing && binding.homeSettings.isShown &&
+                    dockY >= window.decorView.height - 80 * density
+            }
+            MotionEvent.ACTION_MOVE -> if (trackingDock) {
+                val rise = dockY - event.y
+                val drift = kotlin.math.abs(event.x - dockX)
+                if (rise < -12 * density || drift > maxOf(24 * density, rise)) {
+                    cancelDockGesture()
+                } else if (rise < 64 * density) {
+                    if (holding) cancelDockGesture()
+                } else if (!holding || kotlin.math.abs(event.y - holdY) > 10 * density ||
+                    kotlin.math.abs(event.x - holdX) > 10 * density) {
+                    holding = true
+                    holdX = event.x
+                    holdY = event.y
+                    refreshHandler.removeCallbacks(openHeldRecents)
+                    refreshHandler.postDelayed(openHeldRecents, 240)
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                cancelDockGesture()
+        }
+        return super.dispatchTouchEvent(event)
+    }
     private val showPendingReadiness = Runnable {
         if (homeResumed && !childUsePermitted && !bootLocked && !isDestroyed && !isFinishing) {
             binding.homeSetupPanel.visibility = View.VISIBLE
@@ -182,6 +250,11 @@ class HomeActivity : UIObjectActivity() {
         // Initialise layout
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        com.kidslauncher.mdm.server.AppGroups.learningNotice.observe(this) { message ->
+            binding.homeLearning.text = message
+            binding.homeLearning.isVisible = message != null
+        }
+        binding.homeLearning.setOnClickListener { parentPasses.open(learningOnly = true) }
 
         // Android's scoped visual-media picker exposes photos only, never a broad file browser.
         // Its result may arrive before readiness is recomputed after returning to Home, so retain
@@ -221,11 +294,7 @@ class HomeActivity : UIObjectActivity() {
         minimalistAdapter.enableDrag(binding.homeMinimalistList)
         fun applyAppearance() {
             val generation = ++appearanceGeneration
-            homeAppearance.applyChrome(
-                binding.homeMinimalistContainer,
-                binding.homeDock,
-                binding.homeDockSurface,
-            )
+            homeAppearance.applyChrome(binding.homeMinimalistContainer, binding.homeSettings)
             updateGridSpan()
             minimalistAdapter.notifyDataSetChanged()
             val photo = homeAppearance.photoUri() ?: return
@@ -260,10 +329,9 @@ class HomeActivity : UIObjectActivity() {
                     dialog.dismiss()
                 }.show()
         }
-        binding.homePersonalize.setOnClickListener {
-            if (!childUsePermitted) return@setOnClickListener
+        fun chooseAppearance() {
             android.app.AlertDialog.Builder(this).setTitle(R.string.home_appearance)
-                .setItems(arrayOf(getString(R.string.home_wallpaper), getString(R.string.home_product_theme), getString(R.string.home_product_accent), getString(R.string.home_product_layout), getString(R.string.home_parent_settings))) { _, selected ->
+                .setItems(arrayOf(getString(R.string.home_wallpaper), getString(R.string.home_product_theme), getString(R.string.home_product_accent), getString(R.string.home_product_layout))) { _, selected ->
                     if (selected == 0) chooseWallpaper() else if (selected == 1) {
                         android.app.AlertDialog.Builder(this).setTitle(R.string.home_product_theme)
                             .setSingleChoiceItems(R.array.home_themes, homeAppearance.theme) { dialog, theme ->
@@ -278,25 +346,35 @@ class HomeActivity : UIObjectActivity() {
                             }.show()
                     } else if (selected == 2) {
                         chooseAccent { applyAppearance() }
-                    } else if (selected == 4) {
-                        openSettings(this)
                     } else {
                         chooseLayout { applyAppearance() }
                     }
                 }.show()
         }
-        binding.homeAllApps.setOnClickListener { if (childUsePermitted) openAppsList(this) }
-        binding.homeRecents.setOnClickListener {
-            if (childUsePermitted && recents == null && !redirectToLockScreenIfLocked()) {
-                recents = recentAppsDialog(this) { homeResumed && childUsePermitted }
-                recents?.setOnDismissListener { recents = null }
-                recents?.show()
+        binding.homeSettings.setOnClickListener {
+            if (!childUsePermitted || redirectToLockScreenIfLocked()) return@setOnClickListener
+            val entries = buildList {
+                add(R.string.list_title_view)
+                add(R.string.find_apps)
+                if (AppEnforcer.needsLocalRecents(this@HomeActivity)) add(R.string.home_recents)
+                add(R.string.home_appearance)
+                add(R.string.parent_passes)
+                add(R.string.home_parent_settings)
             }
+            android.app.AlertDialog.Builder(this).setTitle(R.string.settings)
+                .setItems(entries.map { getString(it) }.toTypedArray()) { _, index ->
+                    if (!homeResumed || !childUsePermitted || redirectToLockScreenIfLocked()) return@setItems
+                    when (entries[index]) {
+                        R.string.list_title_view -> openAppsList(this)
+                        R.string.find_apps -> openDiscoverApps(this)
+                        R.string.home_recents -> showRecents()
+                        R.string.home_appearance -> chooseAppearance()
+                        R.string.parent_passes -> parentPasses.open()
+                        R.string.home_parent_settings -> openSettings(this)
+                    }
+                }.show()
         }
-        binding.homeFindApps.setOnClickListener {
-            if (childUsePermitted) openDiscoverApps(this@HomeActivity)
-        }
-        binding.homePersonalize.setOnLongClickListener {
+        binding.homeSettings.setOnLongClickListener {
             openSettings(this)
             true
         }
@@ -305,7 +383,6 @@ class HomeActivity : UIObjectActivity() {
         // were actually observed and applied.
         binding.homeMinimalistContainer.visibility = View.INVISIBLE
         binding.homeSetupPanel.visibility = View.VISIBLE
-        binding.homeFindApps.isVisible = false
         binding.homeSetupAction.setOnClickListener { retryReadinessIfAllowed() }
     }
 
@@ -355,7 +432,6 @@ class HomeActivity : UIObjectActivity() {
         if (bootLocked) return
         homeResumed = true
         binding.homeMinimalistContainer.visibility = View.INVISIBLE
-        binding.homeFindApps.isVisible = false
         if (observingWizard || !androidSetupComplete(this)) {
             binding.homeSetupPanel.visibility = View.VISIBLE
             binding.homeSetupMessage.setText(R.string.home_android_setup_pending)
@@ -378,6 +454,8 @@ class HomeActivity : UIObjectActivity() {
     }
 
     override fun onPause() {
+        parentPasses.dismiss()
+        cancelDockGesture()
         recents?.dismiss()
         refreshHandler.removeCallbacks(showPendingReadiness)
         homeResumed = false
@@ -435,13 +513,11 @@ class HomeActivity : UIObjectActivity() {
             if (readiness.childUsePermitted) View.VISIBLE else View.INVISIBLE
         binding.homeSetupPanel.visibility =
             if (readiness.childUsePermitted) View.GONE else View.VISIBLE
-        binding.homeFindApps.isVisible = readiness.childUsePermitted
 
         if (readiness.childUsePermitted) {
             reevaluateLockReasonFromCache(this)
             reconcileKioskMode()
             if (redirectToLockScreenIfLocked()) return
-            binding.homeRecents.isVisible = AppEnforcer.needsLocalRecents(this)
             maybeShowPendingPhotoPreview()
             minimalistAdapter.updateAppsList()
             if (!LauncherPreferences.internal().started()) {

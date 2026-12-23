@@ -148,6 +148,8 @@ object AppGroupRules {
  * is on, like every other restriction (see this repo's CLAUDE.md standing rule).
  */
 object AppGroups {
+    private val learningMessage = androidx.lifecycle.MutableLiveData<String?>()
+    val learningNotice: androidx.lifecycle.LiveData<String?> get() = learningMessage
 
     /** How far before midnight to read events, so an app already open at midnight is counted. */
     private const val LOOKBACK_MS = 3 * 60 * 60 * 1000L
@@ -155,9 +157,10 @@ object AppGroups {
     data class GroupState(
         val group: AppGroupPolicy, val usedMinutes: Int?, val blockReason: GroupBlockReason?,
         val learnedMinutes: Int?, val blocked: Set<String>,
+        val remaining: Int? = null,
     )
 
-    data class Evaluation(val states: List<GroupState>, val foregroundPackage: String?) {
+    data class Evaluation(val states: List<GroupState>, val foregroundPackage: String?, val passUntil: Long? = null) {
         val blockedPackages: Set<String>
             get() = states.flatMap { it.blocked }.toSet()
     }
@@ -188,10 +191,75 @@ object AppGroups {
      * means nothing is blocked. Usage events are read whenever there are groups at all - for the
      * limits, and to know which app is on screen (see [enforce]). */
     fun evaluate(context: Context, effectivePolicy: PolicyResponse?, now: Calendar = Calendar.getInstance()): Evaluation {
-        val groups = effectivePolicy?.appGroups.orEmpty().filter { it.packages.isNotEmpty() }
+        if (effectivePolicy == null || effectivePolicy.appGroups.isEmpty()) return NONE
+        val passes = OfflineParentPasses.active(context, effectivePolicy, now.timeInMillis)
+        val groups = OfflineParentPasses.withPasses(effectivePolicy, passes).filter { it.packages.isNotEmpty() }
         if (groups.isEmpty()) return NONE
-        val usage = foregroundToday(context, now)
-        return Evaluation(groupStates(groups, usage?.first, now), usage?.second)
+        val usage = foregroundToday(context, now, groups)
+        val states = groupStates(groups, usage?.totals, now)
+        val gate = if (OfflineParentPasses.LEARNING in passes) null
+            else learningGate(context, effectivePolicy, groups, usage, now)
+        return Evaluation(states + listOfNotNull(gate), usage?.foreground, passes.values.minOfOrNull { it.until })
+    }
+
+    private data class Usage(val totals: Map<String, Long>, val foreground: String?, val session: Map<String, Long>?)
+
+    internal fun learningRemaining(source: AppGroupPolicy, midnight: Long, totals: Map<String, Long>?,
+                                   session: Map<String, Long>?): Int? {
+        val target = source.learnFirstMinutes ?: return 0
+        val action = source.learnFirstAction.takeIf { (source.learnFirstAtMs ?: 0L) >= midnight }
+        if (action == "skip" || (action != "start" && !source.learnFirstDaily)) return 0
+        val counts = (if (action == "start") session else totals) ?: return null
+        val minutes = source.packages.distinct().sumOf { counts[it] ?: 0L } / 60_000L
+        return (target - minutes.toInt()).coerceAtLeast(0)
+    }
+
+    internal fun learningBlocked(source: AppGroupPolicy, groups: List<AppGroupPolicy>,
+                                 candidates: Set<String>, nowMs: Long): Set<String> {
+        // Explicit parent exceptions still work. Existing hours, group limits and
+        // pauses are evaluated separately and unioned with this set.
+        val exempt = source.packages.toMutableSet()
+        for (group in groups) {
+            if (group.id < 0) continue // A temporary resume only lifts the individual pause.
+            if (AppGroupRules.activeOverride(group, nowMs) == GROUP_OVERRIDE_ALLOW ||
+                group.timePasses["*"]?.let { it.mode == "goal" && it.untilMs > nowMs } == true) {
+                exempt.addAll(group.packages)
+            }
+            for (pkg in group.packages) {
+                val pass = group.timePasses[pkg] ?: continue
+                if (pass.untilMs > nowMs && pass.mode in setOf("goal", "allow")) exempt.add(pkg)
+            }
+        }
+        return candidates - exempt - PARENT_ONLY_PACKAGES
+    }
+
+    // A local-only state covers even newly approved apps without changing group membership.
+    private fun learningGate(context: Context, policy: PolicyResponse?, groups: List<AppGroupPolicy>,
+                             usage: Usage?, now: Calendar): GroupState? {
+        val source = groups.firstOrNull { it.learnFirstMinutes != null } ?: return null
+        val remaining = learningRemaining(source, midnight(now), usage?.totals, usage?.session)
+        if (remaining == 0) return null
+        val access = PolicyAccessDecision.from(policy)
+        if (access.protectedSetup || access.parentMaintenance) return null
+        val candidates = if (access.unrestricted) controllablePackages(context).toSet() else access.allowedPackages
+        val safe = candidates - context.packageName - protectedServicePackages(context) -
+            homeProviderPackages(context.packageManager) -
+            context.getSystemService(android.telecom.TelecomManager::class.java)?.defaultDialerPackage.orEmpty()
+        val blocked = learningBlocked(source, groups, safe, now.timeInMillis)
+        val reason = if (remaining == null) GroupBlockReason.TRACKING_UNAVAILABLE else GroupBlockReason.LEARNING_GOAL
+        return GroupState(AppGroupPolicy(-1, context.getString(R.string.other_apps), blocked.toList()),
+            null, reason, null, blocked, remaining)
+    }
+
+    private fun publishLearning(context: Context, policy: PolicyResponse?, evaluation: Evaluation) {
+        val gate = evaluation.states.firstOrNull { it.group.id == -1L }
+        val source = policy?.appGroups?.firstOrNull { it.learnFirstMinutes != null }
+        val message = when {
+            gate == null || source == null -> null
+            gate.remaining == null -> context.getString(R.string.app_group_tracking_unavailable)
+            else -> context.getString(R.string.home_learn_first, source.name, gate.remaining)
+        }
+        learningMessage.postValue(message)
     }
 
     internal fun groupStates(groups: List<AppGroupPolicy>, totals: Map<String, Long>?, now: Calendar): List<GroupState> {
@@ -228,17 +296,28 @@ object AppGroups {
         )
         // Count time even while restrictions are lifted, so the parent still sees it - just
         // nothing is blocked then.
-        val totals = foregroundToday(context, now)?.first
+        val passes = policy?.let { OfflineParentPasses.active(context, it, now.timeInMillis) }.orEmpty()
+        val groups = policy?.let { OfflineParentPasses.withPasses(it, passes) }.orEmpty()
+        val usage = foregroundToday(context, now, groups)
+        val totals = usage?.totals
         val blocked = mutableMapOf<String, GroupBlockReason>()
-        val reports = groupStates(policy?.appGroups.orEmpty(), totals, now).map { state ->
+        if (!overrideActive && OfflineParentPasses.LEARNING !in passes) learningGate(context, policy, groups, usage, now)?.let { gate ->
+            gate.blocked.forEach { blocked[it] = checkNotNull(gate.blockReason) }
+        }
+        val reports = groupStates(groups, totals, now).mapNotNull { state ->
             if (!overrideActive && state.blockReason != null) {
                 state.blocked.forEach { blocked[it] = state.blockReason }
             }
+            if (state.group.id < 0) return@mapNotNull null
             AppGroupUsageReport(
                 groupId = state.group.id,
                 usedMinutes = state.usedMinutes,
                 day = day,
                 blockedReason = if (overrideActive) null else state.blockReason?.name,
+                learnFirstAtMs = state.group.learnFirstAtMs,
+                learnFirstRemaining = state.group.learnFirstMinutes?.let {
+                    learningRemaining(state.group, midnight(now), totals, usage?.session)
+                },
             )
         }
         return UsageSnapshot(day, totals, reports, blocked)
@@ -257,11 +336,12 @@ object AppGroups {
         val blocked = evaluation.blockedPackages
         val previous = lastApplied
         AppEnforcer.applyPackageStates(context, effectivePolicy, blocked)
+        publishLearning(context, effectivePolicy, evaluation)
         lastApplied = blocked
 
         val foreground = evaluation.foregroundPackage
         if (foreground != null && foreground in blocked && foreground !in previous.orEmpty()) {
-            sendHome(context, evaluation.states.firstOrNull { it.blockReason != null && foreground in it.group.packages })
+            sendHome(context, evaluation.states.firstOrNull { foreground in it.blocked })
         }
     }
 
@@ -278,12 +358,14 @@ object AppGroups {
             val now = Calendar.getInstance()
             val evaluation = evaluate(context, effectivePolicy, now)
             if (evaluation.blockedPackages != lastApplied) enforce(context, effectivePolicy, evaluation)
-            return evaluation.states.minOfOrNull { state ->
+            else publishLearning(context, effectivePolicy, evaluation)
+            val nextGroup = evaluation.states.minOfOrNull { state ->
                 val expiry = state.group.timePasses.values.map { it.untilMs }.filter { it > now.timeInMillis }.minOrNull()
                 minOf(expiry ?: Long.MAX_VALUE, AppGroupRules.nextTransitionAt(
                     state.group, now, state.usedMinutes, state.learnedMinutes
                 ) ?: Long.MAX_VALUE)
             }?.takeUnless { it == Long.MAX_VALUE }
+            return listOfNotNull(nextGroup, evaluation.passUntil).minOrNull()
         } catch (e: Exception) {
             Log.w(LOG_TAG, "App group tick failed", e)
             return null
@@ -316,17 +398,17 @@ object AppGroups {
         }
     }
 
-     /** Foreground millis per package since local midnight, plus the app on screen right now -
-      * or null when Usage Access is unavailable. `null` is capability-unavailable, never zero. */
-    private fun foregroundToday(context: Context, now: Calendar): Pair<Map<String, Long>, String?>? {
-        if (!hasUsageAccess(context)) return null
-        val nowMs = now.timeInMillis
-        val midnight = (now.clone() as Calendar).apply {
+    private fun midnight(now: Calendar) = (now.clone() as Calendar).apply {
             set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
+
+    private fun foregroundToday(context: Context, now: Calendar, groups: List<AppGroupPolicy>): Usage? {
+        if (!hasUsageAccess(context)) return null
+        val nowMs = now.timeInMillis
+        val midnight = midnight(now)
         val events = try {
             context.getSystemService(UsageStatsManager::class.java)
                 .queryEvents(midnight - LOOKBACK_MS, nowMs)
@@ -349,6 +431,9 @@ object AppGroups {
             } ?: continue
             list.add(ForegroundEvent(event.timeStamp, event.packageName, kind))
         }
-        return AppGroupRules.foregroundTime(list, midnight, nowMs)
+        val (totals, foreground) = AppGroupRules.foregroundTime(list, midnight, nowMs)
+        val started = groups.firstOrNull { it.learnFirstMinutes != null && it.learnFirstAction == "start" }
+            ?.learnFirstAtMs?.takeIf { it >= midnight }
+        return Usage(totals, foreground, started?.let { AppGroupRules.foregroundTime(list, it, nowMs).first })
     }
 }

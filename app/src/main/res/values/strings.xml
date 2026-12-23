@@ -134,6 +134,8 @@
     <string name="settings_mdm_usage_access_missing">Not allowed yet - tap to allow. Needed for app groups\' daily time limits. Restrictions lift for a moment while you do it, then come back.</string>
     <string name="toast_mdm_usage_access_hint">Turn on usage access for this app, then press Back.</string>
     <string name="app_group_time_up">Time\'s up for %1$s today</string>
+    <string name="other_apps">other apps</string>
+    <string name="home_learn_first">%1$s · %2$d min left to unlock other apps</string>
     <string name="app_group_learning_goal">Finish your learning goal to unlock %1$s</string>
     <string name="app_group_tracking_unavailable">Ask a parent to check app time tracking</string>
     <string name="app_group_outside_hours">%1$s isn\'t allowed right now</string>
@@ -218,6 +220,16 @@
 
     <string name="settings">Settings</string>
     <string name="home_parent_settings">Parent settings</string>
+    <string name="parent_passes">Parent passes · PIN</string>
+    <string name="parent_pass_empty">No Learn first goal or individually paused apps in the saved policy.</string>
+    <string name="parent_pass_learning">Skip Learn first</string>
+    <string name="parent_pass_resume">Lift pause for %1$s</string>
+    <string name="parent_pass_minutes">%1$d minutes</string>
+    <string name="parent_pass_end">End local pass now</string>
+    <string name="parent_pass_scope">Other rules stay on. Passes end by midnight, on restart or when the policy changes.</string>
+    <string name="parent_pass_failed">Pass not saved. Check the current rules and try again.</string>
+    <string name="parent_pass_saved">Parent pass saved. Other rules still apply.</string>
+    <string name="parent_pass_ended">Local pass ended.</string>
     <string name="home_wallpaper">Wallpaper</string>
     <string name="home_appearance">Appearance</string>
     <string name="home_dock_theme">Dock theme</string>
