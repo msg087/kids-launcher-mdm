@@ -17,6 +17,7 @@ data class VerifiedRelease(
     val minSdk: Int,
     val supportedAbis: Set<String>,
     val files: List<VerifiedReleaseFile>,
+    val vpsReplacementAuthorized: Boolean = false,
 ) {
     fun isComplete(): Boolean =
         releaseId.isNotBlank() &&

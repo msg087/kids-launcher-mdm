@@ -161,7 +161,7 @@ object AppInstaller {
             apkFiles.forEach(File::delete)
             return InstallStartResult.Ineligible(verificationFailure)
         }
-        if (!isLauncher && vpsReplacementBlocked(context.packageManager, release.packageName)) {
+        if (!isLauncher && !release.vpsReplacementAuthorized && vpsReplacementBlocked(context.packageManager, release.packageName)) {
             apkFiles.forEach(File::delete)
             return InstallStartResult.Ineligible("Google Play manages this installed package; VPS replacement withheld")
         }
@@ -228,7 +228,7 @@ object AppInstaller {
                     }
                 }
 
-                if (!isLauncher && vpsReplacementBlocked(context.packageManager, release.packageName)) {
+                if (!isLauncher && !release.vpsReplacementAuthorized && vpsReplacementBlocked(context.packageManager, release.packageName)) {
                     TrackedAppUpdateState.updateOperation(context, installKey, operation.attemptId) {
                         it.copy(state = InstallOperationState.FAILED, failureReason = "Google Play owns installed package")
                     }

@@ -10,10 +10,13 @@ internal data class ManagementEventCandidate(
     val packageName: String? = null,
     val control: String? = null,
     val reason: String,
+    val desired: String? = null,
+    val observed: String? = null,
 ) {
     enum class Type {
         UNAUTHORIZED_PACKAGE_OBSERVED,
         POLICY_APPLY_FAILED,
+        POLICY_APPLY_RECOVERED,
         MANAGEMENT_STATE_CHANGED,
     }
 }

@@ -569,7 +569,7 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
     AppInstaller.reconcileOwnedOperations(context)
     val state = TrackedAppUpdateState.load()
     for (update in if (launcherOnly) launcherUpdates else otherUpdates + launcherUpdates) {
-        if (!update.isLauncher && update.packageName?.let { pkg ->
+        if (!update.isLauncher && !update.vpsReplacementAuthorized && update.packageName.let { pkg ->
             vpsReplacementBlocked(context.packageManager, pkg)
         } == true) {
             Log.i(LOG_TAG, "Withholding VPS replacement of ${update.packageName}: Play-managed or source unreadable")
@@ -597,6 +597,7 @@ private suspend fun checkForTrackedAppUpdates(context: Context, api: MdmApi, aut
                 manifest.versionCode <= BuildConfig.VERSION_CODE ||
                 !manifest.signerSha256.equals(PRODUCTION_LAUNCHER_SIGNER_SHA256, true))) continue
         val verifiedRelease = VerifiedRelease(
+            vpsReplacementAuthorized = manifest.vpsReplacementAuthorized,
             releaseId = manifest.releaseId,
             packageName = manifest.packageName,
             versionCode = manifest.versionCode,

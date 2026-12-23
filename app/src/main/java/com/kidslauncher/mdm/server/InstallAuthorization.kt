@@ -83,6 +83,7 @@ private fun canonicalInstallOrigin(value: String): String? = try {
 }
 
 private fun manifestMatches(manifest: VerifiedReleaseManifest, release: VerifiedRelease): Boolean =
+    manifest.vpsReplacementAuthorized == release.vpsReplacementAuthorized &&
     manifest.releaseId == release.releaseId &&
         manifest.packageName == release.packageName &&
         manifest.versionCode == release.versionCode &&

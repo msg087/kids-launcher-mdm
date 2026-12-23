@@ -77,6 +77,7 @@ object BlockedEventLog {
             ManagementEventCandidate.Type.UNAUTHORIZED_PACKAGE_OBSERVED ->
                 "unauthorized_package_observed" to "urgent"
             ManagementEventCandidate.Type.POLICY_APPLY_FAILED -> "policy_apply_failed" to "urgent"
+            ManagementEventCandidate.Type.POLICY_APPLY_RECOVERED -> "policy_apply_recovered" to "normal"
             ManagementEventCandidate.Type.MANAGEMENT_STATE_CHANGED ->
                 "management_state_changed" to "normal"
         }
@@ -84,9 +85,23 @@ object BlockedEventLog {
             candidate.packageName?.take(256)?.let { put("package_name", JsonPrimitive(it)) }
             candidate.control?.take(128)?.let { put("control", JsonPrimitive(it)) }
             put("reason", JsonPrimitive(candidate.reason.take(160)))
+            candidate.desired?.let { put("desired", JsonPrimitive(it.take(500))) }
+            candidate.observed?.let { put("observed", JsonPrimitive(it.take(500))) }
+            put("severity", JsonPrimitive("error"))
+            candidate.packageName?.let { pkg ->
+                runCatching { context.packageManager.getApplicationInfo(pkg, android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES) }
+                    .getOrNull()?.let { put("application_name", JsonPrimitive(context.packageManager.getApplicationLabel(it).toString())) }
+            }
         }
         synchronized(lock) {
-            enqueue(context, eventType, Instant.now().toString(), null, JsonObject(payload), priority)
+            val identity = reconcileAuthorityLocked(context) ?: return
+            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+            val key = "control_failure:${identity.origin}:${identity.generation}:${candidate.control}:${candidate.packageName}"
+            if (candidate.type == ManagementEventCandidate.Type.POLICY_APPLY_RECOVERED && !prefs.getBoolean(key,false)) return
+            if (enqueue(context, eventType, Instant.now().toString(), null, JsonObject(payload), priority)) {
+                if (candidate.type == ManagementEventCandidate.Type.POLICY_APPLY_FAILED) prefs.edit().putBoolean(key,true).commit()
+                if (candidate.type == ManagementEventCandidate.Type.POLICY_APPLY_RECOVERED) prefs.edit().remove(key).commit()
+            }
         }
     }
 

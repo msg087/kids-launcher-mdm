@@ -13,6 +13,7 @@ import kotlinx.serialization.Serializable
  * string comparison for deciding whether an install is the launcher's own self-update. */
 @Serializable
 data class TrackedAppUpdate(
+    val vpsReplacementAuthorized: Boolean = false,
     val id: Long,
     /** Admin-facing catalog name (e.g. "Tailscale") - used for the install-progress
      * notification, since [packageName] can be blank now. */

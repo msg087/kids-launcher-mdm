@@ -209,11 +209,16 @@ object AppEnforcer {
     @Synchronized
     private fun recordControl(result: EnforcementControlResult) {
         if (controlResults.size < MAX_CONTROL_RESULTS) controlResults.addLast(result)
-        if (result.outcome != "applied") {
+        if (result.outcome in setOf("failed", "refused", "unsupported", "applied", "unchanged")) {
             ManagementEventProducer.offer(
                 ManagementEventCandidate(
-                    type = ManagementEventCandidate.Type.POLICY_APPLY_FAILED,
+                    type = if (result.outcome in setOf("applied", "unchanged"))
+                        ManagementEventCandidate.Type.POLICY_APPLY_RECOVERED else ManagementEventCandidate.Type.POLICY_APPLY_FAILED,
                     control = result.control,
+                    packageName = result.control.substringAfter(':', "").takeIf { it.contains('.') }
+                        ?: result.desired.substringBefore('=').takeIf { it.contains('.') && !it.contains(' ') },
+                    desired = result.desired,
+                    observed = result.observed,
                     reason = "${result.outcome}: ${result.detail ?: result.observed ?: result.desired}",
                 )
             )
@@ -600,6 +605,24 @@ object AppEnforcer {
             }
             val hidden = runCatching { dpm.isApplicationHidden(admin, packageName) }.getOrNull()
             val suspended = runCatching { pm.isPackageSuspended(packageName) }.getOrNull()
+            for ((control, desiredState, actualState) in listOf(
+                Triple("package_hidden", shouldBeHidden, hidden),
+                Triple("package_suspension", shouldBeSuspended, suspended),
+            )) if (actualState == desiredState) {
+                ManagementEventProducer.offer(ManagementEventCandidate(
+                    type = ManagementEventCandidate.Type.POLICY_APPLY_RECOVERED,
+                    control = control, packageName = packageName, reason = "Verified package state restored",
+                    desired = "$packageName=$desiredState", observed = actualState.toString(),
+                ))
+            }
+            if (packageStatesMatch(shouldBeHidden, shouldBeSuspended, hidden, suspended)) {
+                ManagementEventProducer.offer(ManagementEventCandidate(
+                    type = ManagementEventCandidate.Type.POLICY_APPLY_RECOVERED,
+                    control = "package_access:$packageName", packageName = packageName,
+                    reason = "Verified package access restored", desired = "hidden=$shouldBeHidden suspended=$shouldBeSuspended",
+                    observed = "hidden=$hidden suspended=$suspended",
+                ))
+            }
             if (!packageStatesMatch(shouldBeHidden, shouldBeSuspended, hidden, suspended)) recordControl(EnforcementControlResult(
                 control = "package_access:$packageName",
                 desired = "hidden=$shouldBeHidden suspended=$shouldBeSuspended",

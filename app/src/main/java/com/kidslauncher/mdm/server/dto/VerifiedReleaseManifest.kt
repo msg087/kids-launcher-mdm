@@ -5,6 +5,7 @@ import kotlinx.serialization.Serializable
 /** Candidate C1-C immutable release manifest from the verified-release server handoff. */
 @Serializable
 data class VerifiedReleaseManifest(
+    val vpsReplacementAuthorized: Boolean = false,
     val releaseId: String,
     val packageName: String,
     val versionCode: Long,
