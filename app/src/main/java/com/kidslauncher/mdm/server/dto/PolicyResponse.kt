@@ -62,6 +62,7 @@ data class PolicyResponse(
     val bedtimeStartMinutes: Int? = null,
     val bedtimeEndMinutes: Int? = null,
     val kioskDesired: Boolean = false,
+    val kioskPauseUntilMs: Long = 0,
     val lockTaskFeatures: Long = 0,
     val overridePinHash: String? = null,
     val overridePinSalt: String? = null,

@@ -382,9 +382,23 @@ class CommandListenerService : Service() {
             }
             AppEnforcer.enforceGoogleContainment(applicationContext)
             val now = Calendar.getInstance()
-            val lockTransition = KidModeEnforcer.nextTransitionAt(cachedPolicy(), now)
+            val policy = cachedPolicy()
+            val lockTransition = KidModeEnforcer.nextTransitionAt(policy, now)
+            val kioskExpiry = policy?.kioskPauseUntilMs?.takeIf { it > now.timeInMillis }
+            if (policy != null && policy.kioskPauseUntilMs > 0 && policy.kioskRequired() &&
+                !LauncherPreferences.mdm().kioskEnabled() && !OfflineOverride.isActive() &&
+                !LauncherPreferences.mdm().restrictionsPaused()) {
+                AppEnforcer.applyLockTaskState(applicationContext, policy)
+                if (LauncherPreferences.mdm().kioskEnabled()) {
+                    runCatching {
+                        startActivity(android.content.Intent(this@CommandListenerService,
+                            com.kidslauncher.mdm.ui.HomeActivity::class.java)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }
+            }
             val groupTransition = AppGroups.tick(applicationContext)
-            val next = listOfNotNull(lockTransition, groupTransition).minOrNull()
+            val next = listOfNotNull(lockTransition, groupTransition, kioskExpiry).minOrNull()
             handler.post { scheduleLocalPolicyTick(next) }
         }
     }

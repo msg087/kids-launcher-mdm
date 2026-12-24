@@ -163,6 +163,9 @@ private fun ownHomeIsDirectBootAware(context: Context): Boolean = try {
 }
 
 /** Foreground blocking is independent from licensing compatibility. */
+internal fun PolicyResponse.kioskRequired(now: Long = System.currentTimeMillis()): Boolean =
+    kioskDesired && !(policyState == "active" && kioskPauseUntilMs > now && kioskPauseUntilMs - now <= 60 * 60_000L)
+
 private const val PLAY_STORE_PACKAGE = "com.android.vending"
 
 /** Hard backstop for [homeProviderPackages] - hosts AOSP's `FallbackHome`. */
@@ -260,7 +263,7 @@ object AppEnforcer {
         if (!dpm.isDeviceOwnerApp(context.packageName)) return "device_owner_missing"
 
         val access = PolicyAccessDecision.from(policy)
-        val needsKiosk = access.requiresManagedHome(policy?.kioskDesired == true)
+        val needsKiosk = access.requiresManagedHome(policy?.kioskRequired() == true)
         if (needsKiosk) kioskConfigurationFailure(context, policy!!)?.let { return it }
         return try {
             setupControlFailure(lastControlResults(), access, needsKiosk, observedLockTaskMode(context),
@@ -291,12 +294,12 @@ object AppEnforcer {
         if (!androidSetupComplete(context) || launcherUpdateAuthority(context) == null ||
             OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return false
         val policy = cachedPolicy() ?: return false
-        return PolicyAccessDecision.from(policy).requiresManagedHome(policy.kioskDesired) &&
+        return PolicyAccessDecision.from(policy).requiresManagedHome(policy.kioskRequired()) &&
             kioskConfigurationFailure(context, policy) == null
     }
 
     internal fun verifiedGoogleContainment(context:Context,policy:PolicyResponse?):Boolean {
-        if(policy==null || !policy.kioskDesired || ParentGoogleSetup.isActive() ||
+        if(policy==null || !policy.kioskRequired() || ParentGoogleSetup.isActive() ||
             OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return false
         val access=PolicyAccessDecision.from(policy)
         if(access.unrestricted || access.protectedSetup) return false
@@ -735,7 +738,7 @@ object AppEnforcer {
         val access = PolicyAccessDecision.from(effectivePolicy)
         val allowedPackages = access.allowedPackages.takeIf { !access.unrestricted }
         val screenLocked = effectivePolicy != null && mdm.lockReason() != LockReason.NONE
-        val shouldEngageKiosk = screenLocked || access.requiresManagedHome(effectivePolicy?.kioskDesired == true || ParentGoogleSetup.isActive())
+        val shouldEngageKiosk = screenLocked || access.requiresManagedHome(effectivePolicy?.kioskRequired() == true || ParentGoogleSetup.isActive())
         val pinnedPackages =
             if (screenLocked) lockedLockTaskPackages(context, allowedPackages) else allowedPackages.orEmpty() + ownPackage
 
@@ -837,7 +840,7 @@ object AppEnforcer {
         val admin = ComponentName(context, MdmDeviceAdminReceiver::class.java)
         val dpm = context.getSystemService(DevicePolicyManager::class.java)
         val policy = cachedPolicy() ?: return false
-        policy.kioskDesired && (policy.lockTaskFeatures.toInt() and overview) != 0 &&
+        policy.kioskRequired() && (policy.lockTaskFeatures.toInt() and overview) != 0 &&
             LauncherPreferences.mdm().lockReason() == LockReason.NONE &&
             !ParentGoogleSetup.isActive() && !ParentGoogleSetup.needsRecovery(context) &&
             !OfflineOverride.isActive() && !LauncherPreferences.mdm().restrictionsPaused() &&
@@ -860,7 +863,7 @@ object AppEnforcer {
             LauncherPreferences.mdm().lockReason() == LockReason.NONE &&
                 !ParentGoogleSetup.needsRecovery(context) && !ParentGoogleSetup.isActive() &&
                 !OfflineOverride.isActive() && !LauncherPreferences.mdm().restrictionsPaused() &&
-                PolicyAccessDecision.from(it).requiresManagedHome(it.kioskDesired) &&
+                PolicyAccessDecision.from(it).requiresManagedHome(it.kioskRequired()) &&
                 observedLockTaskMode(context) == "locked"
         }
         return synchronized(this) {
