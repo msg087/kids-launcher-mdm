@@ -1,6 +1,5 @@
 package com.kidslauncher.mdm.ui.minimalist
 
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.Rect
 import android.view.LayoutInflater
@@ -9,6 +8,9 @@ import android.view.ViewGroup
 import android.widget.TextView
 import androidx.lifecycle.Observer
 import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.DiffUtil
+import com.kidslauncher.mdm.server.PolicyAccessDecision
+import kotlinx.coroutines.*
 import com.kidslauncher.mdm.Application
 import com.kidslauncher.mdm.R
 import com.kidslauncher.mdm.apps.AbstractDetailedAppInfo
@@ -23,7 +25,6 @@ import org.json.JSONArray
  * Home tiles for pinned and policy-allowed apps. The saved arrangement is presentation only:
  * each refresh derives the visible apps from the current inventory and policy.
  */
-@SuppressLint("NotifyDataSetChanged")
 class MinimalistHomeAdapter(
     private val activity: Activity,
     private val childUsePermitted: () -> Boolean = { true },
@@ -31,7 +32,10 @@ class MinimalistHomeAdapter(
     RecyclerView.Adapter<MinimalistHomeAdapter.ViewHolder>() {
 
     private val apps = (activity.applicationContext as Application).apps
-    private val appsListDisplayed: MutableList<AbstractDetailedAppInfo> = mutableListOf()
+    private data class Tile(val app: AbstractDetailedAppInfo, val label: String)
+    private val appsListDisplayed = mutableListOf<Tile>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var refresh: Job? = null
     private val preferences = activity.getSharedPreferences(HomeAppearance.PREFERENCES, Activity.MODE_PRIVATE)
     private val appearance = HomeAppearance(activity)
     private var dragging = false
@@ -47,13 +51,16 @@ class MinimalistHomeAdapter(
                 if (!childUsePermitted() || source !in appsListDisplayed.indices || target !in appsListDisplayed.indices) return false
                 appsListDisplayed.add(target, appsListDisplayed.removeAt(source))
                 notifyItemMoved(source, target)
-                val order = JSONArray(appsListDisplayed.map { it.getRawInfo().serialize() })
-                preferences.edit().putString("order", order.toString()).apply()
                 return true
             }
 
             override fun onSelectedChanged(holder: RecyclerView.ViewHolder?, actionState: Int) {
                 dragging = actionState == ItemTouchHelper.ACTION_STATE_DRAG
+                if (dragging) refresh?.cancel()
+                else if (actionState == ItemTouchHelper.ACTION_STATE_IDLE && appsListDisplayed.isNotEmpty()) {
+                    val order = JSONArray(appsListDisplayed.map { it.app.getRawInfo().serialize() })
+                    preferences.edit().putString("order", order.toString()).apply()
+                }
                 super.onSelectedChanged(holder, actionState)
             }
 
@@ -66,18 +73,15 @@ class MinimalistHomeAdapter(
         }).attachToRecyclerView(grid)
     }
 
-    // HomeActivity is a plain Activity (not a LifecycleOwner), so this can't use the usual
-    // apps.observe(lifecycleOwner, ...). Installed apps load asynchronously (Application.loadApps),
-    // so without this, a cold start can leave the list empty forever if apps.value was still
-    // null when the adapter was first built. destroy() must be called from onDestroy().
+    // A readiness transition explicitly requests the current snapshot on resume.
     private val appsObserver = Observer<List<AbstractDetailedAppInfo>> { updateAppsList() }
 
     init {
-        updateAppsList()
         apps.observeForever(appsObserver)
     }
 
     fun destroy() {
+        scope.cancel()
         apps.removeObserver(appsObserver)
     }
 
@@ -89,7 +93,7 @@ class MinimalistHomeAdapter(
             if (!childUsePermitted()) return
             val rect = Rect()
             v.getGlobalVisibleRect(rect)
-            appsListDisplayed.getOrNull(bindingAdapterPosition)?.getAction()?.invoke(activity, rect)
+            appsListDisplayed.getOrNull(bindingAdapterPosition)?.app?.getAction()?.invoke(activity, rect)
         }
 
         init {
@@ -104,12 +108,13 @@ class MinimalistHomeAdapter(
     }
 
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-        val app = appsListDisplayed[position]
-        holder.textView.text = app.getCustomLabel(activity)
+        val (app, label) = appsListDisplayed[position]
+        holder.textView.text = label
         // Launcher supplied icons can already be adaptive; setting the drawable bounds preserves
         // their mask while giving touch-friendly 64–80dp visual targets.
         val size = appearance.iconSizePx()
-        val icon = app.getIcon(activity).mutate()
+        val original = app.getIcon(activity)
+        val icon = (original.constantState?.newDrawable(activity.resources) ?: original).mutate()
         icon.setBounds(0, 0, size, size)
         holder.textView.setCompoundDrawablesRelative(null, icon, null, null)
     }
@@ -117,23 +122,50 @@ class MinimalistHomeAdapter(
     override fun getItemCount(): Int = appsListDisplayed.size
 
     fun updateAppsList() {
-        if (dragging) return
-        val selection = LauncherPreferences.minimalist().apps() ?: emptySet()
-        val managed = LauncherPreferences.mdm().enrolled()
-        val assigned = if (managed) cachedPolicy()?.allowlist.orEmpty() else emptyList()
-        appsListDisplayed.clear()
-        apps.value?.let { all ->
-            val candidates = all.filter {
-                val raw = it.getRawInfo()
-                raw in selection || (raw is AppInfo && raw.packageName != activity.packageName && raw.packageName in assigned)
+        if (dragging || !childUsePermitted()) return
+        val all = apps.value ?: return
+        val context = activity.applicationContext
+        refresh?.cancel()
+        refresh = scope.launch {
+            yield() // coalesce preference callbacks from the same policy update
+            val next = try {
+                withContext(Dispatchers.Default) {
+                    val selection = LauncherPreferences.minimalist().apps() ?: emptySet()
+                    val managed = LauncherPreferences.mdm().enrolled()
+                    val policy = if (managed) cachedPolicy() else null
+                    val assigned = policy?.allowlist.orEmpty().toSet()
+                    val candidates = all.filter {
+                        val raw = it.getRawInfo()
+                        raw in selection || (raw is AppInfo && raw.packageName != context.packageName && raw.packageName in assigned)
+                    }
+                    val visible = if (managed) AppFilter(context).visibleApps(
+                        candidates, PolicyAccessDecision.from(policy)
+                    ) else candidates
+                    val saved = runCatching { JSONArray(preferences.getString("order", "[]")) }.getOrDefault(JSONArray())
+                    val ranks = (0 until saved.length()).associate { saved.optString(it) to it }
+                    visible.distinctBy { it.getRawInfo() }.map {
+                        Tile(it, it.getCustomLabel(context))
+                    }.sortedWith(compareBy<Tile> {
+                        ranks[it.app.getRawInfo().serialize()] ?: Int.MAX_VALUE
+                    }.thenBy { it.label.lowercase() })
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("HomeActivity", "Unable to refresh Home tiles", e)
+                emptyList()
             }
-            val visible = if (managed) AppFilter(activity)(candidates) else candidates
-            val saved = JSONArray(preferences.getString("order", "[]"))
-            val ranks = (0 until saved.length()).associate { saved.getString(it) to it }
-            appsListDisplayed.addAll(visible.sortedWith(compareBy<AbstractDetailedAppInfo> {
-                ranks[it.getRawInfo().serialize()] ?: Int.MAX_VALUE
-            }.thenBy { it.getCustomLabel(activity).lowercase() }))
+            if (dragging || !childUsePermitted() || next == appsListDisplayed) return@launch
+            val old = appsListDisplayed.toList()
+            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize() = old.size
+                override fun getNewListSize() = next.size
+                override fun areItemsTheSame(i: Int, j: Int) = old[i].app.getRawInfo() == next[j].app.getRawInfo()
+                override fun areContentsTheSame(i: Int, j: Int) = old[i] == next[j]
+            })
+            appsListDisplayed.clear()
+            appsListDisplayed.addAll(next)
+            diff.dispatchUpdatesTo(this@MinimalistHomeAdapter)
         }
-        notifyDataSetChanged()
     }
 }

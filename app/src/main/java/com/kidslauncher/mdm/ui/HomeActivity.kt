@@ -96,10 +96,10 @@ class HomeActivity : UIObjectActivity() {
                 redirectToLockScreenIfLocked()
             } else if (prefKey == LauncherPreferences.mdm().keys().kioskEnabled()) {
                 reconcileKioskMode()
-            } else {
-                // covers minimalist. (added/removed), apps.hidden (hidden while shown here)
-                // and apps.custom_names (renamed) - all of which can change via the
-                // home screen's own long-press menu.
+            } else if (prefKey == null || prefKey.startsWith("minimalist.") || prefKey.startsWith("apps.") ||
+                prefKey == LauncherPreferences.mdm().keys().kidModePolicy() ||
+                prefKey == LauncherPreferences.mdm().keys().restrictionsPaused() ||
+                prefKey == LauncherPreferences.mdm().keys().offlineOverrideActive()) {
                 minimalistAdapter.updateAppsList()
             }
         }
@@ -143,8 +143,12 @@ class HomeActivity : UIObjectActivity() {
                 cancelDockGesture()
                 dockX = event.x
                 dockY = event.y
+                val edge = window.decorView.rootWindowInsets?.getInsets(
+                    android.view.WindowInsets.Type.mandatorySystemGestures()
+                )?.bottom ?: 0
                 trackingDock = !bootLocked && homeResumed && childUsePermitted &&
                     !photoPreviewShowing && binding.homeSettings.isShown &&
+                    dockY < window.decorView.height - edge &&
                     dockY >= window.decorView.height - 80 * density
             }
             MotionEvent.ACTION_MOVE -> if (trackingDock) {
@@ -160,7 +164,7 @@ class HomeActivity : UIObjectActivity() {
                     holdX = event.x
                     holdY = event.y
                     refreshHandler.removeCallbacks(openHeldRecents)
-                    refreshHandler.postDelayed(openHeldRecents, 240)
+                    refreshHandler.postDelayed(openHeldRecents, 360)
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
@@ -175,7 +179,14 @@ class HomeActivity : UIObjectActivity() {
     }
     // Lenovo Quickstep can move LAST_TASK above HOME just after dispatching a Home
     // intent. Check after the animation, unless the user has already interacted.
+    private var homeGestureDeadline = 0L
+    private fun cancelHomeRecovery() {
+        homeGestureDeadline = 0
+        refreshHandler.removeCallbacks(finishHomeGesture)
+    }
+
     private val finishHomeGesture = Runnable {
+        if (android.os.SystemClock.uptimeMillis() > homeGestureDeadline) return@Runnable
         if (homeResumed || isFinishing || isDestroyed || bootLocked || !isUserUnlocked(this) ||
             getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked ||
             !getSystemService(android.os.PowerManager::class.java).isInteractive ||
@@ -187,23 +198,31 @@ class HomeActivity : UIObjectActivity() {
         runCatching {
             manager.appTasks.firstOrNull { it.taskInfo.taskId == taskId &&
                 it.taskInfo.topActivity == componentName }?.let {
+                homeGestureDeadline = 0 // Never chase task changes after a recovery attempt.
                 android.util.Log.i("HomeActivity", "Retrying interrupted Lenovo Home gesture")
                 it.moveToFront()
             }
         }.onFailure { android.util.Log.w("HomeActivity", "Home gesture retry unavailable", it) }
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        refreshHandler.removeCallbacks(finishHomeGesture)
-        if (!bootLocked && Build.MODEL == "TB336FU" &&
+    private fun observeHomeRequest(intent: Intent) {
+        cancelHomeRecovery()
+        if (!bootLocked && Build.MODEL.endsWith("TB336FU", ignoreCase = true) &&
             intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
+            cancelDockGesture()
+            recents?.dismiss()
+            homeGestureDeadline = android.os.SystemClock.uptimeMillis() + 950
             refreshHandler.postDelayed(finishHomeGesture, 450)
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        observeHomeRequest(intent)
+    }
+
     override fun onUserInteraction() {
-        refreshHandler.removeCallbacks(finishHomeGesture)
+        cancelHomeRecovery()
         super.onUserInteraction()
     }
     private var observingWizard = false
@@ -250,6 +269,7 @@ class HomeActivity : UIObjectActivity() {
         // Initialise layout
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        if (savedInstanceState == null) observeHomeRequest(intent)
         com.kidslauncher.mdm.server.AppGroups.learningNotice.observe(this) { message ->
             binding.homeLearning.text = message
             binding.homeLearning.isVisible = message != null
@@ -290,6 +310,9 @@ class HomeActivity : UIObjectActivity() {
         binding.homeMinimalistList.addOnLayoutChangeListener { grid, _, _, _, _, _, _, _, _ ->
             updateGridSpan()
         }
+        // ItemTouchHelper already owns drag translations. Do not cross-fade old and new
+        // labels during a policy refresh or while the grid changes column count.
+        binding.homeMinimalistList.itemAnimator = null
         binding.homeMinimalistList.adapter = minimalistAdapter
         minimalistAdapter.enableDrag(binding.homeMinimalistList)
         fun applyAppearance() {
@@ -424,7 +447,8 @@ class HomeActivity : UIObjectActivity() {
 
         LauncherPreferences.getSharedPreferences()
             .registerOnSharedPreferenceChangeListener(sharedPreferencesListener)
-        refreshHandler.post(refreshRunnable)
+        // onResume already checks readiness. Don't race a second check against it.
+        refreshHandler.postDelayed(refreshRunnable, LOCK_REASON_REFRESH_INTERVAL_MS)
     }
 
     override fun onResume() {
@@ -454,6 +478,13 @@ class HomeActivity : UIObjectActivity() {
     }
 
     override fun onPause() {
+        // Some Quickstep animations resume Home first, then put the game back above
+        // it after the initial 450ms check. Retry only within this specific Home request.
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now < homeGestureDeadline) {
+            refreshHandler.removeCallbacks(finishHomeGesture)
+            refreshHandler.postDelayed(finishHomeGesture, (homeGestureDeadline - now).coerceAtMost(220L))
+        }
         parentPasses.dismiss()
         cancelDockGesture()
         recents?.dismiss()

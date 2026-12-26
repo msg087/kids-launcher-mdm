@@ -81,13 +81,14 @@ object AppGroupRules {
      * Pure scheduling hint. A usage-limit crossing still needs the service's normal one-minute
      * usage tick because usage time can advance between known clock transitions.
      */
-    fun nextTransitionAt(group: AppGroupPolicy, now: Calendar, usedMinutes: Int?, learnedMinutes: Int? = null): Long? {
+    fun nextTransitionAt(group: AppGroupPolicy, now: Calendar, usedMinutes: Int?, learnedMinutes: Int? = null,
+                         lookAheadMinutes: Int = 8 * 24 * 60): Long? {
         val current = blockReason(group, now, usedMinutes, learnedMinutes)
         val cursor = now.clone() as Calendar
         cursor.set(Calendar.SECOND, 0)
         cursor.set(Calendar.MILLISECOND, 0)
         cursor.add(Calendar.MINUTE, 1)
-        repeat(8 * 24 * 60) {
+        repeat(lookAheadMinutes) {
             val today = cursor.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
             if (blockReason(group, cursor, if (today) usedMinutes else usedMinutes?.let { 0 },
                     if (today) learnedMinutes else learnedMinutes?.let { 0 }) != current) return cursor.timeInMillis
@@ -362,7 +363,9 @@ object AppGroups {
             val nextGroup = evaluation.states.minOfOrNull { state ->
                 val expiry = state.group.timePasses.values.map { it.untilMs }.filter { it > now.timeInMillis }.minOrNull()
                 minOf(expiry ?: Long.MAX_VALUE, AppGroupRules.nextTransitionAt(
-                    state.group, now, state.usedMinutes, state.learnedMinutes
+                    // The service always ticks within 60s. Only the next minute
+                    // boundary can arrive sooner, even across a timezone transition.
+                    state.group, now, state.usedMinutes, state.learnedMinutes, lookAheadMinutes = 1
                 ) ?: Long.MAX_VALUE)
             }?.takeUnless { it == Long.MAX_VALUE }
             return listOfNotNull(nextGroup, evaluation.passUntil).minOrNull()

@@ -315,6 +315,7 @@ object AppEnforcer {
         }.getOrDefault(false)
     }
 
+    @Synchronized
     internal fun enforceGoogleContainment(context:Context,force:Boolean=false) {
         if(OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return
         val policy=cachedPolicy()

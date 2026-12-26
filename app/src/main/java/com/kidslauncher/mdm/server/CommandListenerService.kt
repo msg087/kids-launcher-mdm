@@ -383,7 +383,8 @@ class CommandListenerService : Service() {
             AppEnforcer.enforceGoogleContainment(applicationContext)
             val now = Calendar.getInstance()
             val policy = cachedPolicy()
-            val lockTransition = KidModeEnforcer.nextTransitionAt(policy, now)
+            // No need to simulate eight days on every one-minute service tick.
+            val lockTransition = KidModeEnforcer.nextTransitionAt(policy, now, lookAheadMinutes = 1)
             val kioskExpiry = policy?.kioskPauseUntilMs?.takeIf { it > now.timeInMillis }
             if (policy != null && policy.kioskPauseUntilMs > 0 && policy.kioskRequired() &&
                 !LauncherPreferences.mdm().kioskEnabled() && !OfflineOverride.isActive() &&

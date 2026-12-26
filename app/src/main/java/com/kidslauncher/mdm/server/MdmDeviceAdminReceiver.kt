@@ -26,8 +26,8 @@ class MdmDeviceAdminReceiver : DeviceAdminReceiver() {
             try {
                 // Includes return from parent maintenance: restore approved package access,
                 // then allow Play background services only under verified child containment.
-                AppGroups.enforce(context.applicationContext, cachedPolicy())
                 AppEnforcer.enforceGoogleContainment(context.applicationContext)
+                AppGroups.enforce(context.applicationContext, cachedPolicy())
             } catch (e: Exception) {
                 Log.e(LOG_TAG, "Package reconciliation after kiosk entry failed", e)
             } finally {
@@ -40,7 +40,14 @@ class MdmDeviceAdminReceiver : DeviceAdminReceiver() {
         if(!com.kidslauncher.mdm.launcherPreferencesReady) return
         val pending=goAsync()
         Thread {
-            try { AppEnforcer.enforceGoogleContainment(context.applicationContext,force=true) }
+            try {
+                // Exit and re-entry callbacks run on different threads. A delayed exit
+                // must not leave Play suspended after verified kiosk re-entry.
+                synchronized(AppEnforcer) {
+                    AppEnforcer.enforceGoogleContainment(context.applicationContext,
+                        force = AppEnforcer.observedLockTaskMode(context) != "locked")
+                }
+            }
             finally { pending.finish() }
         }.start()
     }

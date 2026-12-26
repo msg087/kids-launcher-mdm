@@ -10,7 +10,7 @@
     android:maxLines="2"
     android:ellipsize="end"
     android:textColor="@android:color/white"
-    android:shadowColor="#CC000000"
-    android:shadowRadius="3"
-    android:shadowDy="1"
+    android:shadowColor="#99000000"
+    android:shadowRadius="1.5"
+    android:shadowDy="0"
     android:textSize="15sp" />

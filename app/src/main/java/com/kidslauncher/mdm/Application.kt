@@ -137,7 +137,7 @@ class Application : android.app.Application() {
     private var customAppNames: HashMap<AbstractAppInfo, String>? = null
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, pref ->
         if (pref == getString(R.string.settings_apps_custom_names_key)) {
-            customAppNames = LauncherPreferences.apps().customNames()
+            synchronized(this) { customAppNames = LauncherPreferences.apps().customNames() }
         }
     }
 
@@ -272,14 +272,31 @@ class Application : android.app.Application() {
         // retry-until-connected backstop either way, same as before.
     }
 
+    @Synchronized
     fun getCustomAppNames(): HashMap<AbstractAppInfo, String> {
         return (customAppNames ?: LauncherPreferences.apps().customNames() ?: HashMap())
             .also { customAppNames = it }
     }
 
-    private fun loadApps() {
+    // Package changes often arrive in bursts during policy enforcement. Only one icon
+    // scan may run at a time; retain a single follow-up for changes during a scan.
+    private val appRefreshes = kotlinx.coroutines.channels.Channel<Unit>(
+        kotlinx.coroutines.channels.Channel.CONFLATED
+    )
+    private val inventoryWorker by lazy {
         CoroutineScope(Dispatchers.Default).launch {
-            apps.postValue(getApps(packageManager, applicationContext))
+            for (ignored in appRefreshes) {
+                try {
+                    apps.postValue(getApps(packageManager, applicationContext))
+                } catch (e: RuntimeException) {
+                    android.util.Log.w("Launcher", "App inventory refresh failed", e)
+                }
+            }
         }
+    }
+
+    private fun loadApps() {
+        inventoryWorker.start()
+        appRefreshes.trySend(Unit)
     }
 }

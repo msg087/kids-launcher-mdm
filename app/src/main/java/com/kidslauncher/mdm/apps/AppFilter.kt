@@ -14,21 +14,24 @@ class AppFilter(
     var pinnedVisibility: AppSetVisibility = AppSetVisibility.VISIBLE
 ) {
 
-    operator fun invoke(apps: List<AbstractDetailedAppInfo>): List<AbstractDetailedAppInfo> {
-        var apps =
-            apps.sortedBy { app -> app.getCustomLabel(context).lowercase(Locale.ROOT) }
+    operator fun invoke(apps: List<AbstractDetailedAppInfo>): List<AbstractDetailedAppInfo> =
+        visibleApps(apps, PolicyAccessDecision.from(cachedPolicy()))
+            .sortedBy { it.getCustomLabel(context).lowercase(Locale.ROOT) }
 
+    internal fun visibleApps(
+        apps: List<AbstractDetailedAppInfo>, access: PolicyAccessDecision,
+    ): List<AbstractDetailedAppInfo> {
         val hidden = LauncherPreferences.apps().hidden() ?: setOf()
         val pinned = LauncherPreferences.minimalist().apps() ?: setOf()
-
-        apps = apps.filter { info ->
+        val recovery = OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()
+        val suspended = mutableMapOf<String, Boolean>()
+        return apps.filter { info ->
+            val pkg = (info.getRawInfo() as? AppInfo)?.packageName
             hiddenVisibility.predicate(hidden, info)
                     && pinnedVisibility.predicate(pinned, info)
-                    && isLocallyAuthorized(info)
-                    && !isMdmSuspended(info)
+                    && (pkg == null || ((recovery || access.allows(pkg)) &&
+                        !suspended.getOrPut(pkg) { isMdmSuspended(pkg) }))
         }
-
-        return apps
     }
 
     /**
@@ -37,24 +40,12 @@ class AppFilter(
      * excludes anything currently OS-suspended, so a live-updating drawer/home list never shows an
      * app the parent has blocked even if hiding doesn't fully take effect on a given Android version.
      */
-    private fun isMdmSuspended(info: AbstractDetailedAppInfo): Boolean {
-        val packageName = (info.getRawInfo() as? AppInfo)?.packageName ?: return false
+    private fun isMdmSuspended(packageName: String): Boolean {
         return try {
             context.packageManager.isPackageSuspended(packageName)
         } catch (e: PackageManager.NameNotFoundException) {
-            false
+            true
         }
-    }
-
-    /**
-     * PackageManager state converges asynchronously after a policy/install callback. Use the same
-     * cached authorization decision as enforcement so an unauthorized icon is not briefly offered
-     * during that window. OS suspension remains the authoritative check for group pauses.
-     */
-    private fun isLocallyAuthorized(info: AbstractDetailedAppInfo): Boolean {
-        if (OfflineOverride.isActive() || LauncherPreferences.mdm().restrictionsPaused()) return true
-        val packageName = (info.getRawInfo() as? AppInfo)?.packageName ?: return true
-        return PolicyAccessDecision.from(cachedPolicy()).allows(packageName)
     }
 
     companion object {

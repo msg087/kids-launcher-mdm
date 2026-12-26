@@ -205,6 +205,15 @@ class AppGroupRulesTest {
     }
 
     @Test
+    fun `service lookahead catches the next minute without scanning distant transitions`() {
+        val games = group(start = 22 * 60, end = 2 * 60)
+        assertNull(AppGroupRules.nextTransitionAt(games, at(23, 59), 0, lookAheadMinutes = 1))
+        val boundary = at(1, 59).apply { set(Calendar.SECOND, 53) }
+        assertEquals(AppGroupRules.nextTransitionAt(games, boundary, 0),
+            AppGroupRules.nextTransitionAt(games, boundary, 0, lookAheadMinutes = 1))
+    }
+
+    @Test
     fun `next group transition crosses overnight allowed-hours boundary`() {
         val now = at(23, 59)
         val transition = AppGroupRules.nextTransitionAt(

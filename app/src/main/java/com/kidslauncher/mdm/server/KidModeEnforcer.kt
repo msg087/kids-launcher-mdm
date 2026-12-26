@@ -57,14 +57,14 @@ object KidModeEnforcer {
      * windows and DST gaps/repeated hours using the device timezone. Runtime owner 06 can schedule
      * this exact instant or cheaply call reevaluate after a timezone/clock-change broadcast.
      */
-    fun nextTransitionAt(policy: PolicyResponse?, now: Calendar): Long? {
+    fun nextTransitionAt(policy: PolicyResponse?, now: Calendar, lookAheadMinutes: Int = 8 * 24 * 60): Long? {
         policy ?: return null
         val current = evaluate(policy, now)
         val cursor = now.clone() as Calendar
         cursor.set(Calendar.SECOND, 0)
         cursor.set(Calendar.MILLISECOND, 0)
         cursor.add(Calendar.MINUTE, 1)
-        repeat(8 * 24 * 60) {
+        repeat(lookAheadMinutes) {
             if (evaluate(policy, cursor) != current) return cursor.timeInMillis
             cursor.add(Calendar.MINUTE, 1)
         }
